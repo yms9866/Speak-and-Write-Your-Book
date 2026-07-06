@@ -45,13 +45,18 @@ from storage import (
     set_chapter_recording,
     update_chapter,
 )
-from transcriber import get_transcriber, suggest_corrections
+from transcriber import (
+    apply_suggestions,
+    get_transcriber,
+    suggest_corrections,
+    transcribe_audio_with_gemini,
+)
 
 
-load_dotenv()
+load_dotenv(override=True)
 
 
-app = FastAPI(title="QalFlow Amharic Live Transcription API")
+app = FastAPI(title="QalFlow Amharic Gemini Transcription API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -88,6 +93,12 @@ class ProcessTextRequest(BaseModel):
     text: str = ""
 
 
+class ApplyCorrectionsRequest(BaseModel):
+    text: str = ""
+    suggestions: list[dict[str, Any]] = Field(default_factory=list)
+    approved_ids: list[str] = Field(default_factory=list)
+
+
 @app.on_event("startup")
 async def startup() -> None:
     print("[APP] startup: initializing database", flush=True)
@@ -101,13 +112,17 @@ async def health() -> dict[str, Any]:
     transcriber = get_transcriber()
     return {
         "ok": True,
-        "transcriber": transcriber.status(),
+        "liveDraftTranscriber": transcriber.status(),
     }
 
 
 @app.post("/api/transcriber/warmup")
 async def api_warmup_transcriber() -> dict[str, Any]:
-    print("[API] warmup requested", flush=True)
+    """
+    Warm up Whisper only for Live Draft.
+    Gemini batch transcription does not need warmup.
+    """
+    print("[API] live draft warmup requested", flush=True)
     transcriber = get_transcriber()
     await asyncio.to_thread(transcriber.warm_up)
     status = transcriber.status()
@@ -216,6 +231,131 @@ async def api_process_chapter_text(
     }
 
 
+@app.post("/api/chapters/{chapter_id}/apply-corrections")
+async def api_apply_corrections(
+    chapter_id: int,
+    payload: ApplyCorrectionsRequest,
+) -> dict[str, Any]:
+    _require_chapter(chapter_id)
+
+    result = apply_suggestions(
+        payload.text,
+        payload.suggestions,
+        payload.approved_ids,
+    )
+
+    return {
+        "chapterId": chapter_id,
+        **result,
+    }
+
+
+@app.post("/api/chapters/{chapter_id}/transcribe")
+async def api_transcribe_chapter(
+    chapter_id: int,
+    file: UploadFile = File(...),
+    mode: str = Query(default="batch"),
+    append: bool = Query(default=False),
+    save_recording: bool = Query(default=True),
+    engine: str = Query(default="gemini"),
+) -> dict[str, Any]:
+    """
+    High Quality / non-live transcription endpoint.
+
+    Default:
+    - engine=gemini
+    - mode=batch
+    - saves uploaded audio for later download/export
+
+    Example:
+    POST /api/chapters/5/transcribe?mode=batch&append=true&save_recording=true&engine=gemini
+    """
+    chapter = _require_chapter(chapter_id)
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Audio file is empty")
+
+    transcribe_mode = "live" if mode == "live" else "batch"
+    transcribe_engine = "whisper" if engine == "whisper" else "gemini"
+    previous_text = chapter["body"] if append else ""
+
+    temp_path = save_temp_audio_chunk(
+        data,
+        session_id=new_session_id(),
+        chunk_index=1,
+        mime_type=file.content_type,
+    )
+
+    try:
+        print(
+            f"[BATCH] chapter={chapter_id}, engine={transcribe_engine}, "
+            f"mode={transcribe_mode}, append={append}, size={len(data)}, "
+            f"content_type={file.content_type}",
+            flush=True,
+        )
+
+        if transcribe_engine == "gemini":
+            result = await asyncio.to_thread(
+                transcribe_audio_with_gemini,
+                temp_path,
+                file.content_type,
+            )
+        else:
+            result = await asyncio.to_thread(
+                get_transcriber().transcribe_file,
+                temp_path,
+                mode=transcribe_mode,
+                previous_text=previous_text,
+            )
+    finally:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+
+    text = result.text.strip()
+
+    if not text and result.status not in {"ok", "ignored"}:
+        raise HTTPException(
+            status_code=422,
+            detail=result.detail or "Transcription produced no text.",
+        )
+
+    recording_path = None
+    if save_recording:
+        recording_path = save_chapter_recording(
+            chapter_id,
+            data,
+            mime_type=file.content_type,
+        )
+        set_chapter_recording(chapter_id, str(recording_path), file.content_type)
+
+    updated = get_chapter(chapter_id)
+
+    if text:
+        if append and chapter["body"].strip():
+            updated = append_chapter_text(chapter_id, text)
+        else:
+            updated = update_chapter(chapter_id, chapter["title"], text)
+
+    return {
+        "ok": True,
+        "chapterId": chapter_id,
+        "text": text,
+        "body": updated.get("body", "") if updated else "",
+        "language": result.language,
+        "duration": result.duration,
+        "status": result.status,
+        "detail": result.detail,
+        "mode": transcribe_mode,
+        "engine": transcribe_engine,
+        "provider": result.provider,
+        "recordingSaved": bool(recording_path),
+        "recordingPath": str(recording_path) if recording_path else None,
+    }
+
+
 @app.post("/api/chapters/{chapter_id}/recording")
 async def api_upload_recording(
     chapter_id: int,
@@ -317,22 +457,16 @@ async def ws_transcribe(
     websocket: WebSocket,
     chapter_id: int | None = Query(default=None),
     mime_type: str | None = Query(default="audio/webm"),
+    persist: bool = Query(default=False),
 ) -> None:
     """
-    Live transcription endpoint.
+    Live Draft endpoint.
 
-    Debug purpose:
-    If frontend shows "sent" count but "text" is 0, watch these terminal logs.
-
-    Important logs:
-    - [WS] chunk received: frontend is sending audio
-    - [ASR] raw_text: Whisper result before filtering
-    - [WS] transcription result: final backend decision
-    - [WS] sending payload: backend sent response to frontend
+    This remains Whisper-based. For best High Quality results use the normal
+    /api/chapters/{chapter_id}/transcribe endpoint, which uses Gemini.
     """
-
     print("\n[WS] New websocket request", flush=True)
-    print(f"[WS] chapter_id={chapter_id}, mime_type={mime_type}", flush=True)
+    print(f"[WS] chapter_id={chapter_id}, mime_type={mime_type}, persist={persist}", flush=True)
 
     await websocket.accept()
     print("[WS] accepted", flush=True)
@@ -340,9 +474,7 @@ async def ws_transcribe(
     transcriber = get_transcriber()
     session_id = new_session_id()
     chunk_index = 0
-
-    print(f"[WS] session_id={session_id}", flush=True)
-    print(f"[WS] transcriber_status={transcriber.status()}", flush=True)
+    session_text = ""
 
     await websocket.send_json(
         {
@@ -355,29 +487,24 @@ async def ws_transcribe(
 
     try:
         while True:
-            print("[WS] waiting for message...", flush=True)
             message = await websocket.receive()
-
-            print(f"[WS] received message type={message.get('type')}", flush=True)
 
             if message.get("type") == "websocket.disconnect":
                 print("[WS] client disconnected", flush=True)
                 break
 
             if message.get("text"):
-                print(f"[WS] text/control message={message.get('text')}", flush=True)
                 try:
                     control = json.loads(message["text"])
                     if control.get("type") == "stop":
                         print("[WS] stop message received", flush=True)
                         break
                 except json.JSONDecodeError:
-                    print("[WS] text message is not valid JSON", flush=True)
+                    pass
                 continue
 
             audio_bytes = message.get("bytes")
             if not audio_bytes:
-                print("[WS] no audio bytes in message", flush=True)
                 continue
 
             chunk_index += 1
@@ -393,29 +520,14 @@ async def ws_transcribe(
                 mime_type=mime_type,
             )
 
-            print(f"[WS] chunk #{chunk_index} saved to {temp_path}", flush=True)
-
             try:
-                print(f"[WS] transcribing chunk #{chunk_index}...", flush=True)
-                result = await asyncio.to_thread(transcriber.transcribe_file, temp_path)
-
-                print(
-                    "[WS] transcription result:",
-                    {
-                        "chunk": chunk_index,
-                        "text": result.text,
-                        "status": result.status,
-                        "language": result.language,
-                        "duration": result.duration,
-                        "detail": result.detail,
-                    },
-                    flush=True,
+                result = await asyncio.to_thread(
+                    transcriber.transcribe_file,
+                    temp_path,
+                    mode="live",
+                    previous_text=session_text,
                 )
             except Exception as exc:  # noqa: BLE001
-                print(
-                    f"[WS] transcription crashed: {type(exc).__name__}: {exc}",
-                    flush=True,
-                )
                 await websocket.send_json(
                     {
                         "type": "error",
@@ -428,33 +540,30 @@ async def ws_transcribe(
             finally:
                 try:
                     temp_path.unlink()
-                    print(f"[WS] deleted temp chunk {temp_path}", flush=True)
-                except OSError as exc:
-                    print(f"[WS] could not delete temp chunk: {exc}", flush=True)
+                except OSError:
+                    pass
 
             text = result.text.strip()
 
-            if text and chapter_id:
-                print(f"[WS] appending text to chapter {chapter_id}: {text}", flush=True)
+            if text:
+                separator = " " if session_text.strip() else ""
+                session_text = f"{session_text}{separator}{text}".strip()
+
+            if text and chapter_id and persist:
                 append_chapter_text(chapter_id, text)
-            else:
-                print(
-                    f"[WS] not appending. text_empty={not bool(text)}, chapter_id={chapter_id}",
-                    flush=True,
-                )
 
-            payload = {
-                "type": "transcript",
-                "chunkIndex": chunk_index,
-                "text": text,
-                "language": result.language,
-                "duration": result.duration,
-                "status": result.status,
-                "detail": result.detail,
-            }
-
-            print(f"[WS] sending payload to frontend: {payload}", flush=True)
-            await websocket.send_json(payload)
+            await websocket.send_json(
+                {
+                    "type": "transcript",
+                    "chunkIndex": chunk_index,
+                    "text": text,
+                    "sessionText": session_text,
+                    "language": result.language,
+                    "duration": result.duration,
+                    "status": result.status,
+                    "detail": result.detail,
+                }
+            )
 
     except WebSocketDisconnect:
         print("[WS] WebSocketDisconnect caught", flush=True)
@@ -463,9 +572,6 @@ async def ws_transcribe(
         print(f"[WS] RuntimeError: {exc}", flush=True)
         if "disconnect message" not in str(exc):
             raise
-    except Exception as exc:
-        print(f"[WS] unexpected error: {type(exc).__name__}: {exc}", flush=True)
-        raise
     finally:
         print("[WS] closing websocket", flush=True)
         try:

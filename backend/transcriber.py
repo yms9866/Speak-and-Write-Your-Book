@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,11 +14,9 @@ from dotenv import load_dotenv
 
 
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR / ".env", override=True)
 
 
-# Common ASR mistakes for Amharic church/religious dictation.
-# Add more terms here as you notice repeated mistakes from Whisper.
 RELIGIOUS_TERM_FIXES: dict[str, str] = {
     "የሉል እግዚአብሔር": "የልዑል እግዚአብሔር",
     "ሉል እግዚአብሔር": "ልዑል እግዚአብሔር",
@@ -37,9 +37,18 @@ class TranscriptionResult:
     duration: float | None = None
     status: str = "ok"
     detail: str | None = None
+    provider: str = "unknown"
 
 
 class FasterWhisperTranscriber:
+    """
+    Optional engine for Live Draft.
+
+    Gemini is used for High Quality batch transcription.
+    Whisper is kept only for live preview chunks because Gemini full-audio
+    transcription is not ideal for simple browser chunk streaming.
+    """
+
     def __init__(self) -> None:
         self.model_name = os.getenv("QALFLOW_WHISPER_MODEL", "small")
         self.device = os.getenv("QALFLOW_WHISPER_DEVICE", "cpu")
@@ -61,73 +70,91 @@ class FasterWhisperTranscriber:
         self._get_model()
         return self.status()
 
-    def transcribe_file(self, audio_path: Path) -> TranscriptionResult:
+    def transcribe_file(
+        self,
+        audio_path: Path,
+        *,
+        mode: str = "live",
+        previous_text: str = "",
+    ) -> TranscriptionResult:
         model = self._get_model()
         if model is None:
             return TranscriptionResult(
                 text="",
                 status="unavailable",
                 detail=self._load_error
-                or "Install faster-whisper and configure the model to enable transcription.",
+                or "Install faster-whisper and configure the model to enable live draft transcription.",
+                provider="whisper",
             )
 
         try:
-            print(f"[ASR] transcribe_file path={audio_path}", flush=True)
             print(
-                f"[ASR] file exists={audio_path.exists()} "
+                f"[WHISPER] transcribing mode={mode}, path={audio_path}, "
+                f"exists={audio_path.exists()}, "
                 f"size={audio_path.stat().st_size if audio_path.exists() else 0}",
                 flush=True,
             )
 
-            segments, info = model.transcribe(
-                str(audio_path),
-                language="am",
-                task="transcribe",
-                beam_size=5,
-                vad_filter=True,
-                vad_parameters=dict(
-                    min_silence_duration_ms=500
-                ),
-                initial_prompt=(
-                    "ይህ የአማርኛ የመጽሐፍ ጽሑፍ ዲክቴሽን ነው። "
+            is_live = mode == "live"
+
+            transcribe_kwargs: dict[str, Any] = {
+                "language": "am",
+                "task": "transcribe",
+                "beam_size": 1 if is_live else 5,
+                "best_of": 1 if is_live else 5,
+                "vad_filter": False if is_live else True,
+                "condition_on_previous_text": False if is_live else True,
+                "no_speech_threshold": 0.25 if is_live else 0.45,
+                "compression_ratio_threshold": 2.4,
+                "log_prob_threshold": -1.0,
+                "initial_prompt": (
+                    "ይህ የአማርኛ ዲክቴሽን ነው። "
                     "በአማርኛ ፊደል ብቻ ጻፍ። "
-                    "የኦርቶዶክስ ቤተ ክርስቲያን ቃላትን በትክክል ጻፍ። "
                     "ልዑል እግዚአብሔር፣ ቤተ ክርስቲያን፣ ማኅበር፣ ጸሎት።"
                 ),
-                condition_on_previous_text=False,
-                no_speech_threshold=0.6,
-            )
+            }
+
+            if not is_live and previous_text.strip():
+                transcribe_kwargs["initial_prompt"] += f"\nPrevious text:\n{previous_text[-1000:]}"
+
+            if transcribe_kwargs["vad_filter"]:
+                transcribe_kwargs["vad_parameters"] = {
+                    "min_silence_duration_ms": 500,
+                    "speech_pad_ms": 250,
+                }
+
+            segments, info = model.transcribe(str(audio_path), **transcribe_kwargs)
 
             raw_text = " ".join(segment.text.strip() for segment in segments).strip()
-            print(f"[ASR] raw_text={raw_text!r}", flush=True)
+            print(f"[WHISPER] raw_text={raw_text!r}", flush=True)
 
             normalized = normalize_amharic_text(raw_text)
-            print(f"[ASR] normalized={normalized!r}", flush=True)
+            print(f"[WHISPER] normalized={normalized!r}", flush=True)
 
-            is_bad = is_likely_bad_transcript(normalized)
-            print(f"[ASR] is_bad={is_bad}", flush=True)
-
-            if is_bad:
+            if is_likely_bad_transcript(normalized):
                 return TranscriptionResult(
                     text="",
                     language=getattr(info, "language", "am") or "am",
                     duration=getattr(info, "duration", None),
                     status="ignored",
                     detail="Ignored non-Amharic/noise-like transcription chunk.",
+                    provider="whisper",
                 )
 
             return TranscriptionResult(
                 text=normalized,
                 language=getattr(info, "language", "am") or "am",
                 duration=getattr(info, "duration", None),
+                provider="whisper",
             )
 
         except Exception as exc:  # noqa: BLE001
-            print(f"[ASR] error={type(exc).__name__}: {exc}", flush=True)
+            print(f"[WHISPER] error={type(exc).__name__}: {exc}", flush=True)
             return TranscriptionResult(
                 text="",
                 status="error",
                 detail=f"{type(exc).__name__}: {exc}",
+                provider="whisper",
             )
 
     def _get_model(self) -> Any | None:
@@ -138,7 +165,7 @@ class FasterWhisperTranscriber:
 
         try:
             print(
-                "[ASR] loading faster-whisper model:",
+                "[WHISPER] loading faster-whisper model:",
                 {
                     "model": self.model_name,
                     "device": self.device,
@@ -155,16 +182,199 @@ class FasterWhisperTranscriber:
                 compute_type=self.compute_type,
             )
 
-            print("[ASR] model loaded", flush=True)
+            print("[WHISPER] model loaded", flush=True)
             return self._model
 
         except Exception as exc:  # noqa: BLE001
             self._load_error = f"{type(exc).__name__}: {exc}"
-            print(f"[ASR] model load error={self._load_error}", flush=True)
+            print(f"[WHISPER] model load error={self._load_error}", flush=True)
             return None
 
 
+def transcribe_audio_with_gemini(
+    audio_path: Path,
+    mime_type: str | None = None,
+) -> TranscriptionResult:
+    """
+    High Quality mode: transcribe the full recorded audio using Gemini.
+
+    Browser audio is usually audio/webm. Gemini audio docs list formats such as
+    WAV/MP3/AIFF/AAC/OGG/FLAC, so this function converts unsupported browser
+    WebM audio to WAV before uploading.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model = os.getenv("GEMINI_AUDIO_MODEL", "gemini-3.5-flash")
+
+    if not api_key:
+        return TranscriptionResult(
+            text="",
+            status="unavailable",
+            detail="GEMINI_API_KEY is not set.",
+            provider="gemini",
+        )
+
+    converted_path: Path | None = None
+
+    try:
+        from google import genai
+
+        upload_path, upload_mime = prepare_audio_for_gemini(audio_path, mime_type)
+        if upload_path != audio_path:
+            converted_path = upload_path
+
+        print(
+            f"[GEMINI-ASR] uploading audio path={upload_path}, "
+            f"mime={upload_mime}, size={upload_path.stat().st_size}",
+            flush=True,
+        )
+
+        client = genai.Client(api_key=api_key)
+        uploaded_file = client.files.upload(file=str(upload_path))
+
+        prompt = """
+Transcribe this audio accurately.
+
+Rules:
+1. The speech is mainly Amharic.
+2. Write the transcript in Ethiopic Amharic script.
+3. Do not translate to English.
+4. Do not summarize.
+5. Do not explain.
+6. Preserve the speaker's meaning.
+7. Add simple punctuation only when obvious.
+8. Keep religious and Orthodox Christian terms accurate.
+9. Important vocabulary: ልዑል, እግዚአብሔር, ቤተ ክርስቲያን, ማኅበር, ጸሎት, ቅዱስ, ወንጌል.
+10. Return only the transcript text. No markdown. No labels.
+""".strip()
+
+        interaction = client.interactions.create(
+            model=model,
+            input=[
+                {"type": "text", "text": prompt},
+                {
+                    "type": "audio",
+                    "uri": uploaded_file.uri,
+                    "mime_type": getattr(uploaded_file, "mime_type", None)
+                    or getattr(uploaded_file, "mimeType", None)
+                    or upload_mime,
+                },
+            ],
+        )
+
+        raw_text = getattr(interaction, "output_text", "") or ""
+        print(f"[GEMINI-ASR] raw_text={raw_text!r}", flush=True)
+
+        text = normalize_amharic_text(raw_text)
+        print(f"[GEMINI-ASR] normalized={text!r}", flush=True)
+
+        if not text:
+            return TranscriptionResult(
+                text="",
+                status="ignored",
+                detail="Gemini returned an empty transcript.",
+                provider="gemini",
+            )
+
+        if is_likely_bad_transcript(text):
+            return TranscriptionResult(
+                text="",
+                status="ignored",
+                detail="Gemini returned a non-Amharic/noise-like transcript.",
+                provider="gemini",
+            )
+
+        return TranscriptionResult(
+            text=text,
+            language="am",
+            status="ok",
+            detail="Transcribed by Gemini.",
+            provider="gemini",
+        )
+
+    except Exception as exc:  # noqa: BLE001
+        print(f"[GEMINI-ASR] error={type(exc).__name__}: {exc}", flush=True)
+        return TranscriptionResult(
+            text="",
+            status="error",
+            detail=f"{type(exc).__name__}: {exc}",
+            provider="gemini",
+        )
+
+    finally:
+        if converted_path:
+            try:
+                converted_path.unlink()
+            except OSError:
+                pass
+
+
+def prepare_audio_for_gemini(
+    audio_path: Path,
+    mime_type: str | None,
+) -> tuple[Path, str]:
+    mime = (mime_type or "").lower()
+
+    supported = {
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3",
+        "audio/aiff": ".aiff",
+        "audio/aac": ".aac",
+        "audio/ogg": ".ogg",
+        "audio/flac": ".flac",
+    }
+
+    for supported_mime, suffix in supported.items():
+        if supported_mime in mime and audio_path.suffix.lower() == suffix:
+            return audio_path, supported_mime
+
+    # Browser usually gives audio/webm; convert to WAV for Gemini.
+    return convert_audio_to_wav(audio_path), "audio/wav"
+
+
+def convert_audio_to_wav(audio_path: Path) -> Path:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError(
+            "ffmpeg is required to convert browser WebM audio to WAV for Gemini. "
+            "Install ffmpeg and make sure it is available in PATH."
+        )
+
+    output_path = audio_path.with_suffix(".gemini.wav")
+
+    command = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(audio_path),
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        str(output_path),
+    ]
+
+    print(f"[AUDIO] converting for Gemini: {' '.join(command)}", flush=True)
+
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "ffmpeg conversion failed: "
+            f"{completed.stderr[-1000:] if completed.stderr else completed.stdout}"
+        )
+
+    return output_path
+
+
 def normalize_amharic_text(text: str) -> str:
+    text = strip_model_labels(text)
     text = normalize_spaces(text)
     if not text:
         return ""
@@ -181,18 +391,25 @@ def normalize_amharic_text(text: str) -> str:
     text = re.sub(r"\s+([።፣፤፥!?])", r"\1", text)
     text = remove_repeated_words(text)
 
-    # Do not force period on non-Amharic/noise text.
+    # Apply deterministic church term fixes.
+    for wrong, right in RELIGIOUS_TERM_FIXES.items():
+        text = text.replace(wrong, right)
+
     if text and contains_ethiopic(text) and text[-1] not in "።!?":
         text += "።"
 
     return text
 
 
+def strip_model_labels(text: str) -> str:
+    text = text.strip()
+    text = re.sub(r"^```(?:text|amharic|json)?", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"```$", "", text).strip()
+    text = re.sub(r"^(transcript|transcription|amharic transcript)\s*:\s*", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
 def normalize_spaces(text: str) -> str:
-    """
-    Collapse multiple spaces/tabs into one space.
-    Keep newlines, but clean spaces around them.
-    """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
@@ -201,10 +418,6 @@ def normalize_spaces(text: str) -> str:
 
 
 def normalize_for_compare(text: str) -> str:
-    """
-    Used only to decide if a suggestion is meaningful.
-    It ignores extra spacing differences.
-    """
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -239,15 +452,15 @@ def ethiopic_ratio(text: str) -> float:
 
 def is_likely_bad_transcript(text: str) -> bool:
     cleaned = text.strip()
+
     if not cleaned:
         return True
 
-    # Whisper can hallucinate English text during silence/noise.
     if not contains_ethiopic(cleaned):
         return True
 
-    # Ignore chunks dominated by Latin alphabet hallucinations.
-    if ethiopic_ratio(cleaned) < 0.35:
+    # Allow some English names/technical terms, but reject mostly foreign/gibberish text.
+    if ethiopic_ratio(cleaned) < 0.25:
         return True
 
     lower = cleaned.lower()
@@ -267,32 +480,28 @@ def suggest_corrections(text: str) -> dict[str, Any]:
     text = text or ""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
 
-    # Do not print the actual API key.
     print("GEMINI_API_KEY loaded:", bool(api_key), flush=True)
 
     if api_key:
         try:
-            print("gemini suggestion", flush=True)
+            print("[GEMINI-EDIT] suggestion", flush=True)
             return suggest_corrections_with_gemini(text, api_key)
 
         except Exception as exc:  # noqa: BLE001
             fallback = suggest_corrections_locally(text)
             fallback["provider"] = "local-fallback"
             fallback["error"] = f"{type(exc).__name__}: {exc}"
-            print("local suggestion", flush=True)
-            print(fallback["error"], flush=True)
+            print("[GEMINI-EDIT] fallback:", fallback["error"], flush=True)
             return fallback
 
     result = suggest_corrections_locally(text)
     result["provider"] = "local"
     result["error"] = "GEMINI_API_KEY is not set."
-    print("local suggestion", flush=True)
     return result
 
 
 def suggest_corrections_with_gemini(text: str, api_key: str) -> dict[str, Any]:
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    model = os.getenv("GEMINI_TEXT_MODEL", os.getenv("GEMINI_AUDIO_MODEL", "gemini-3.5-flash"))
 
     pre_corrected_text, local_suggestions = apply_custom_term_fixes(text)
 
@@ -301,69 +510,36 @@ You are a professional Amharic editor for book writers.
 
 The user dictated Amharic speech. Improve it carefully.
 
-Core rules:
-1. Preserve the author's meaning. Do not add new ideas, examples, facts, names, dates, or explanations.
-2. Keep the text in Amharic Ethiopic script unless a word was originally English, a name, a technical term, or an abbreviation.
+Rules:
+1. Preserve meaning. Do not add new ideas, facts, dates, or explanations.
+2. Keep Amharic in Ethiopic script.
 3. Fix punctuation, spelling, repeated words, grammar, sentence flow, and paragraphing.
 4. Use Ethiopian punctuation where natural: ። ፣ ፤ ፥
-5. Do not over-polish. Keep the author's natural voice, tone, and speaking style.
-6. Do not make the text sound artificial, overly formal, or like a translated document.
-7. Return every change separately so the UI can show a flag near changed words, phrases, or sentences.
-8. Each change must include the exact original phrase that appears in the raw text. Do not paraphrase the original field.
-9. Each replacement must be short enough to approve or reject safely. Prefer word-level or phrase-level changes.
-10. Avoid whole-paragraph rewrites unless absolutely necessary.
-11. If a sentence needs major improvement, split the correction into smaller changes whenever possible.
-12. Do not change correct Amharic words just to make the style different.
-13. Do not replace the user's dialect, religious wording, cultural expressions, or personal style unless it is clearly an error.
-14. Do not remove meaningful repetition if it is used for emphasis. Only remove accidental repeated words.
-15. Do not change names of people, places, organizations, Bible/church terms, or quoted speech unless there is an obvious spelling issue.
-16. If the raw text is unclear, make the smallest reasonable correction and mention uncertainty in the reason.
-17. If punctuation is missing, add it naturally without changing the sentence meaning.
-18. If paragraphing is needed, suggest paragraph breaks as separate changes with type "paragraph".
-19. If no correction is needed, return the original text as correctedText and an empty changes array.
-20. The correctedText must equal the raw text plus all approved-style suggested changes applied consistently.
-21. Each change must be independently understandable and independently approvable.
-22. The original value must appear exactly once in the raw text when possible. If it appears multiple times, include enough surrounding words to identify the correct occurrence.
-23. Avoid suggesting the same correction more than once.
-24. Use clear, short reasons in simple English.
-25. Return ONLY valid JSON. Do not include markdown, explanations, comments, or code fences.
-26. Pay attention to religious, church, Bible, and Orthodox Christian expressions. Correct common ASR mistakes in these terms when the context clearly shows the intended phrase.
-27. Use context to fix near-sounding Amharic words. For example, if the text says "የሉል እግዚአብሔር", suggest "የልዑል እግዚአብሔር".
-28. Treat "ልዑል", "እግዚአብሔር", "ቤተ ክርስቲያን", "ማኅበር", "ጸሎት", "ቅዱስ", "ቅድስት", "ወንጌል", "ሐዋርያ", and similar church terms as important vocabulary.
-29. Collapse multiple spaces between words into one space in correctedText.
-30. Do not create a visible suggestion only for invisible spacing changes unless the spacing issue appears repeatedly or affects readability.
-31. If the only issue is extra spaces, fix correctedText but return either an empty changes array or one spacing change with type "spacing".
-32. Do not return suggestions when the original text and correctedText are effectively the same after trimming and normalizing spaces.
-33. Before adding a change, check that it is meaningful. Do not suggest style-only changes when the sentence is already correct.
-34. Do not suggest changing punctuation if the current punctuation is already acceptable.
-35. Do not suggest replacing a word with the exact same word.
-36. Never return a change where original and replacement are identical after trimming spaces.
-37. If the text is already correct, return correctedText as the same text and changes as an empty array.
+5. Do not over-polish. Keep the author's natural voice.
+6. Return every change separately for approve/reject UI.
+7. Each change must include the exact original phrase that appears in the raw text.
+8. Prefer word-level or phrase-level changes. Avoid full paragraph rewrites.
+9. Do not change correct Amharic words just for style.
+10. Correct church/Bible/Orthodox terms carefully.
+11. Collapse multiple spaces.
+12. Never return a change where original and replacement are identical.
+13. If no correction is needed, return correctedText equal to the input and changes as [].
+14. Return ONLY valid JSON. No markdown.
 
-Examples:
-- Raw: "የሉል እግዚአብሔር ቤተሰቦች"
-  Correct: "የልዑል እግዚአብሔር ቤተሰቦች"
-  Change type: "religious_term"
+Important religious vocabulary:
+ልዑል, እግዚአብሔር, ቤተ ክርስቲያን, ማኅበር, ጸሎት, ቅዱስ, ቅድስት, ወንጌል, ሐዋርያ
 
-- Raw: "ሰላም   እንዴት   ናችሁ"
-  Correct: "ሰላም እንዴት ናችሁ"
-  Change type: "spacing"
-
-- Raw: "ሰላም እንዴት ናችሁ?"
-  Correct: "ሰላም እንዴት ናችሁ?"
-  Changes: []
-
-Return ONLY valid JSON using this schema:
+Return schema:
 {{
-  "correctedText": "the full corrected Amharic text",
+  "correctedText": "full corrected Amharic text",
   "changes": [
     {{
       "id": "c1",
       "type": "punctuation | spelling | grammar | paragraph | repeated_word | wording | spacing | religious_term",
       "label": "short label",
-      "original": "exact original phrase from raw text",
-      "replacement": "suggested replacement",
-      "reason": "short explanation",
+      "original": "exact original phrase",
+      "replacement": "replacement phrase",
+      "reason": "short reason",
       "confidence": 0.0
     }}
   ]
@@ -389,11 +565,13 @@ Raw text:
         },
     }
 
+    # generateContent remains fine for text correction.
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     response = requests.post(
         url,
         params={"key": api_key},
         json=payload,
-        timeout=45,
+        timeout=60,
     )
     response.raise_for_status()
     data = response.json()
@@ -415,8 +593,6 @@ Raw text:
 
     changes = parsed.get("changes") or parsed.get("suggestions") or []
     gemini_suggestions = normalize_gemini_changes(changes)
-
-    # Merge deterministic local fixes with Gemini suggestions.
     all_suggestions = local_suggestions + gemini_suggestions
 
     cleaned = clean_correction_result(
@@ -496,7 +672,6 @@ def suggest_corrections_locally(text: str) -> dict[str, Any]:
 
     suggestions.extend(repeated_word_suggestions(text))
 
-    # Add a normalize suggestion only when it is more than simple spaces and not already covered.
     if normalize_for_compare(corrected) != normalize_for_compare(text):
         if not suggestions:
             suggestions.append(
@@ -543,7 +718,6 @@ def apply_custom_term_fixes(text: str) -> tuple[str, list[dict[str, Any]]]:
 def repeated_word_suggestions(text: str) -> list[dict[str, Any]]:
     suggestions: list[dict[str, Any]] = []
 
-    # Works for Ethiopic words and avoids relying only on \b behavior.
     matches = re.finditer(
         r"(?P<word>[^\s።፣፤፥!?]+)\s+(?P=word)(?=$|\s|[።፣፤፥!?])",
         text,
@@ -602,8 +776,6 @@ def clean_correction_result(
 
         item_type = str(item.get("type") or "edit")
 
-        # For phrase/word changes, avoid suggestions that cannot be highlighted.
-        # Allow whole-text spacing/paragraph suggestions because they may use the full raw text.
         if (
             item_type not in {"spacing", "paragraph"}
             and original
@@ -630,7 +802,6 @@ def clean_correction_result(
             }
         )
 
-    # If the text is effectively the same, do not show suggestions.
     if raw_normalized == corrected_normalized:
         return {
             "correctedText": corrected_normalized,
@@ -640,6 +811,36 @@ def clean_correction_result(
     return {
         "correctedText": corrected_text,
         "suggestions": cleaned,
+    }
+
+
+def apply_suggestions(
+    text: str,
+    suggestions: list[dict[str, Any]],
+    approved_ids: list[str],
+) -> dict[str, Any]:
+    approved = set(approved_ids)
+    final_text = text or ""
+    applied: list[dict[str, Any]] = []
+
+    for suggestion in suggestions:
+        suggestion_id = str(suggestion.get("id") or "")
+        if suggestion_id not in approved:
+            continue
+
+        original = str(suggestion.get("original") or "")
+        replacement = str(suggestion.get("replacement") or "")
+
+        if not original:
+            continue
+
+        if original in final_text:
+            final_text = final_text.replace(original, replacement, 1)
+            applied.append(suggestion)
+
+    return {
+        "text": final_text,
+        "applied": applied,
     }
 
 
