@@ -1,3 +1,4 @@
+backend/.env
 backend/.venv/
 backend/data/
 frontend/node_modules/
