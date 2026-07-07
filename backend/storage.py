@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ def init_db() -> None:
                 project_id INTEGER NOT NULL,
                 title TEXT NOT NULL,
                 body TEXT NOT NULL DEFAULT '',
+                body_html TEXT NOT NULL DEFAULT '',
                 recording_path TEXT,
                 recording_mime_type TEXT,
                 sort_order INTEGER NOT NULL DEFAULT 0,
@@ -60,6 +62,7 @@ def init_db() -> None:
                 chapter_id INTEGER NOT NULL,
                 title TEXT NOT NULL,
                 body TEXT NOT NULL,
+                body_html TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
             )
@@ -69,6 +72,8 @@ def init_db() -> None:
         _ensure_column(db, "chapters", "recording_path", "TEXT")
         _ensure_column(db, "chapters", "recording_mime_type", "TEXT")
         _ensure_column(db, "chapters", "sort_order", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(db, "chapters", "body_html", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(db, "chapter_versions", "body_html", "TEXT NOT NULL DEFAULT ''")
         _backfill_chapter_sort_order(db)
         db.commit()
 
@@ -300,28 +305,40 @@ def rename_chapter(chapter_id: int, title: str) -> dict[str, Any] | None:
     return get_chapter(chapter_id)
 
 
-def update_chapter(chapter_id: int, title: str, body: str) -> dict[str, Any] | None:
+def update_chapter(
+    chapter_id: int,
+    title: str,
+    body: str,
+    body_html: str | None = None,
+) -> dict[str, Any] | None:
     current = get_chapter(chapter_id)
     if not current:
         return None
 
     now = utc_now()
+    next_body_html = body_html if body_html is not None else plain_text_to_html(body)
 
     with connect() as db:
         db.execute(
             """
-            INSERT INTO chapter_versions (chapter_id, title, body, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO chapter_versions (chapter_id, title, body, body_html, created_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (chapter_id, current["title"], current.get("body") or "", now),
+            (
+                chapter_id,
+                current["title"],
+                current.get("body") or "",
+                current.get("body_html") or plain_text_to_html(current.get("body") or ""),
+                now,
+            ),
         )
         db.execute(
             """
             UPDATE chapters
-            SET title = ?, body = ?, updated_at = ?
+            SET title = ?, body = ?, body_html = ?, updated_at = ?
             WHERE id = ?
             """,
-            (title, body, now, chapter_id),
+            (title, body, next_body_html, now, chapter_id),
         )
         db.execute(
             "UPDATE projects SET updated_at = ? WHERE id = ?",
@@ -332,21 +349,27 @@ def update_chapter(chapter_id: int, title: str, body: str) -> dict[str, Any] | N
     return get_chapter(chapter_id)
 
 
-def autosave_chapter(chapter_id: int, title: str, body: str) -> dict[str, Any] | None:
+def autosave_chapter(
+    chapter_id: int,
+    title: str,
+    body: str,
+    body_html: str | None = None,
+) -> dict[str, Any] | None:
     current = get_chapter(chapter_id)
     if not current:
         return None
 
     now = utc_now()
+    next_body_html = body_html if body_html is not None else plain_text_to_html(body)
 
     with connect() as db:
         db.execute(
             """
             UPDATE chapters
-            SET title = ?, body = ?, updated_at = ?
+            SET title = ?, body = ?, body_html = ?, updated_at = ?
             WHERE id = ?
             """,
-            (title, body, now, chapter_id),
+            (title, body, next_body_html, now, chapter_id),
         )
         db.execute(
             "UPDATE projects SET updated_at = ? WHERE id = ?",
@@ -464,3 +487,8 @@ def clear_chapter_recording(chapter_id: int) -> dict[str, Any] | None:
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any]:
     return dict(row) if row else {}
+
+
+def plain_text_to_html(value: str) -> str:
+    paragraphs = (value or "").splitlines() or [""]
+    return "".join(f"<p>{escape(paragraph) or '<br>'}</p>" for paragraph in paragraphs)

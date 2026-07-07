@@ -1302,6 +1302,41 @@ function labelForType(type) {
   return labels[type] || "Suggested edit";
 }
 
+function plainTextToHtml(value) {
+  const lines = String(value || "").split(/\r?\n/);
+  return (lines.length ? lines : [""]).map((line) => `<p>${escapeHtml(line) || "<br>"}</p>`).join("");
+}
+
+function escapeHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function replaceTextInHtml(htmlValue, original, replacement) {
+  if (!original || typeof document === "undefined") return null;
+
+  const template = document.createElement("template");
+  template.innerHTML = htmlValue || "";
+  const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
+
+  let node = walker.nextNode();
+  while (node) {
+    const index = node.nodeValue.indexOf(original);
+    if (index >= 0) {
+      node.nodeValue = `${node.nodeValue.slice(0, index)}${replacement}${node.nodeValue.slice(index + original.length)}`;
+      return template.innerHTML;
+    }
+
+    node = walker.nextNode();
+  }
+
+  return null;
+}
+
 function safeFilename(value) {
   return value.trim().replace(/[\\/:*?"<>|]+/g, "_").replace(/\s+/g, "_").slice(0, 80) || "recording";
 }

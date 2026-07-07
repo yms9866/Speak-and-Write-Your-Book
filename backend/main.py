@@ -87,8 +87,11 @@ class ChapterRename(BaseModel):
 
 
 class ChapterUpdate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     title: str = Field(min_length=1, max_length=120)
     body: str = ""
+    body_html: str | None = Field(default=None, alias="bodyHtml")
 
 
 class ChapterOrderUpdate(BaseModel):
@@ -265,7 +268,7 @@ async def api_get_chapter(chapter_id: int) -> dict[str, Any]:
 
 @app.put("/api/chapters/{chapter_id}")
 async def api_update_chapter(chapter_id: int, payload: ChapterUpdate) -> dict[str, Any]:
-    chapter = update_chapter(chapter_id, payload.title, payload.body)
+    chapter = update_chapter(chapter_id, payload.title, payload.body, payload.body_html)
     if not chapter:
         raise HTTPException(status_code=404, detail="Chapter not found")
     return chapter
@@ -273,7 +276,7 @@ async def api_update_chapter(chapter_id: int, payload: ChapterUpdate) -> dict[st
 
 @app.patch("/api/chapters/{chapter_id}/autosave")
 async def api_autosave_chapter(chapter_id: int, payload: ChapterUpdate) -> dict[str, Any]:
-    chapter = autosave_chapter(chapter_id, payload.title, payload.body)
+    chapter = autosave_chapter(chapter_id, payload.title, payload.body, payload.body_html)
     if not chapter:
         raise HTTPException(status_code=404, detail="Chapter not found")
     return chapter
