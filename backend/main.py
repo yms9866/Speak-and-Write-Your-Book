@@ -20,7 +20,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from audio_utils import (
     delete_chapter_recording,
@@ -30,6 +30,7 @@ from audio_utils import (
 )
 from storage import (
     append_chapter_text,
+    autosave_chapter,
     clear_chapter_recording,
     create_chapter,
     create_project,
@@ -42,6 +43,7 @@ from storage import (
     list_versions,
     rename_chapter,
     rename_project,
+    reorder_chapters,
     set_chapter_recording,
     update_chapter,
 )
@@ -89,8 +91,19 @@ class ChapterUpdate(BaseModel):
     body: str = ""
 
 
+class ChapterOrderUpdate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    chapter_ids: list[int] = Field(alias="chapterIds")
+
+
 class ProcessTextRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     text: str = ""
+    edit_strength: str = Field(default="standard", alias="editStrength")
+    writing_mode: str = Field(default="raw", alias="writingMode")
+    protected_terms: list[str] = Field(default_factory=list, alias="protectedTerms")
 
 
 class ApplyCorrectionsRequest(BaseModel):
@@ -165,6 +178,81 @@ async def api_delete_project(project_id: int) -> dict[str, Any]:
     return {"ok": True, "deletedProjectId": project_id}
 
 
+@app.patch("/api/projects/{project_id}/chapters/reorder")
+async def api_reorder_project_chapters(
+    project_id: int,
+    payload: ChapterOrderUpdate,
+) -> dict[str, Any]:
+    _require_project(project_id)
+    project = reorder_chapters(project_id, payload.chapter_ids)
+
+    if not project:
+        raise HTTPException(
+            status_code=400,
+            detail="Chapter order must include every chapter in this project.",
+        )
+
+    return project
+
+
+@app.get("/api/projects/{project_id}/export.txt")
+async def api_export_project_txt(project_id: int) -> StreamingResponse:
+    project = _require_project(project_id)
+    return _download(
+        _build_project_text(project),
+        f"{project['name']}.txt",
+        "text/plain; charset=utf-8",
+    )
+
+
+@app.get("/api/projects/{project_id}/export.docx")
+async def api_export_project_docx(project_id: int) -> StreamingResponse:
+    project = _require_project(project_id)
+    return _download(
+        _build_project_docx(project),
+        f"{project['name']}.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+
+@app.get("/api/projects/{project_id}/export.pdf")
+async def api_export_project_pdf(project_id: int) -> StreamingResponse:
+    project = _require_project(project_id)
+    return _download(_build_project_pdf(project), f"{project['name']}.pdf", "application/pdf")
+
+
+@app.get("/api/projects/{project_id}/export-all.zip")
+async def api_export_project_all(project_id: int) -> StreamingResponse:
+    project = _require_project(project_id)
+    buffer = BytesIO()
+
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("project.txt", _build_project_text(project))
+        archive.writestr("project.docx", _build_project_docx(project))
+        archive.writestr("project.pdf", _build_project_pdf(project))
+
+        for index, chapter in enumerate(_project_chapters(project), start=1):
+            chapter_name = _archive_filename(
+                f"{index:02d}_{chapter['title']}",
+                fallback=f"chapter_{index:02d}",
+            )
+            archive.writestr(f"chapters/{chapter_name}.txt", _build_chapter_text(chapter))
+            archive.writestr(f"chapters/{chapter_name}.docx", _build_docx(chapter))
+            archive.writestr(f"chapters/{chapter_name}.pdf", _build_pdf(chapter))
+
+            path_value = chapter.get("recording_path")
+            if path_value:
+                path = Path(path_value)
+                if path.exists():
+                    suffix = path.suffix or ".webm"
+                    archive.writestr(
+                        f"recordings/{chapter_name}_recording{suffix}",
+                        path.read_bytes(),
+                    )
+
+    return _download(buffer.getvalue(), f"{project['name']}_export.zip", "application/zip")
+
+
 @app.post("/api/chapters")
 async def api_create_chapter(payload: ChapterCreate) -> dict[str, Any]:
     return create_chapter(payload.project_id, payload.title)
@@ -178,6 +266,14 @@ async def api_get_chapter(chapter_id: int) -> dict[str, Any]:
 @app.put("/api/chapters/{chapter_id}")
 async def api_update_chapter(chapter_id: int, payload: ChapterUpdate) -> dict[str, Any]:
     chapter = update_chapter(chapter_id, payload.title, payload.body)
+    if not chapter:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+    return chapter
+
+
+@app.patch("/api/chapters/{chapter_id}/autosave")
+async def api_autosave_chapter(chapter_id: int, payload: ChapterUpdate) -> dict[str, Any]:
+    chapter = autosave_chapter(chapter_id, payload.title, payload.body)
     if not chapter:
         raise HTTPException(status_code=404, detail="Chapter not found")
     return chapter
@@ -211,7 +307,12 @@ async def api_chapter_versions(chapter_id: int) -> list[dict[str, Any]]:
 
 @app.post("/api/process-text")
 async def api_process_text(payload: ProcessTextRequest) -> dict[str, Any]:
-    return suggest_corrections(payload.text)
+    return suggest_corrections(
+        payload.text,
+        edit_strength=payload.edit_strength,
+        writing_mode=payload.writing_mode,
+        protected_terms=payload.protected_terms,
+    )
 
 
 @app.post("/api/chapters/{chapter_id}/process-text")
@@ -222,7 +323,12 @@ async def api_process_chapter_text(
     chapter = _require_chapter(chapter_id)
     text = payload.text.strip() or chapter["body"]
 
-    result = suggest_corrections(text)
+    result = suggest_corrections(
+        text,
+        edit_strength=payload.edit_strength,
+        writing_mode=payload.writing_mode,
+        protected_terms=payload.protected_terms,
+    )
 
     return {
         "chapterId": chapter_id,
@@ -587,7 +693,43 @@ def _require_chapter(chapter_id: int) -> dict[str, Any]:
     return chapter
 
 
+def _require_project(project_id: int) -> dict[str, Any]:
+    project = next((item for item in list_projects() if item["id"] == project_id), None)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+def _build_chapter_text(chapter: dict[str, Any]) -> bytes:
+    return (chapter.get("body") or "").encode("utf-8")
+
+
+def _build_project_text(project: dict[str, Any]) -> bytes:
+    parts = [project["name"]]
+
+    for chapter in _project_chapters(project):
+        body = chapter.get("body") or ""
+        parts.append(f"{chapter['title']}\n\n{body}".strip())
+
+    return "\n\n".join(part for part in parts if part).encode("utf-8")
+
+
 def _build_docx(chapter: dict[str, Any]) -> bytes:
+    return _build_docx_document(
+        chapter["title"],
+        [{"body": chapter.get("body") or ""}],
+    )
+
+
+def _build_project_docx(project: dict[str, Any]) -> bytes:
+    sections = [
+        {"title": chapter["title"], "body": chapter.get("body") or ""}
+        for chapter in _project_chapters(project)
+    ]
+    return _build_docx_document(project["name"], sections or [{"body": ""}])
+
+
+def _build_docx_document(title: str, sections: list[dict[str, Any]]) -> bytes:
     try:
         from docx import Document
     except ImportError as exc:
@@ -597,10 +739,15 @@ def _build_docx(chapter: dict[str, Any]) -> bytes:
         ) from exc
 
     document = Document()
-    document.add_heading(chapter["title"], level=1)
+    document.add_heading(title, level=1)
 
-    for paragraph in (chapter.get("body") or "").splitlines() or [""]:
-        document.add_paragraph(paragraph)
+    for section in sections:
+        section_title = section.get("title")
+        if section_title:
+            document.add_heading(section_title, level=2)
+
+        for paragraph in (section.get("body") or "").splitlines() or [""]:
+            document.add_paragraph(paragraph)
 
     buffer = BytesIO()
     document.save(buffer)
@@ -608,6 +755,21 @@ def _build_docx(chapter: dict[str, Any]) -> bytes:
 
 
 def _build_pdf(chapter: dict[str, Any]) -> bytes:
+    return _build_pdf_document(
+        chapter["title"],
+        [{"body": chapter.get("body") or ""}],
+    )
+
+
+def _build_project_pdf(project: dict[str, Any]) -> bytes:
+    sections = [
+        {"title": chapter["title"], "body": chapter.get("body") or ""}
+        for chapter in _project_chapters(project)
+    ]
+    return _build_pdf_document(project["name"], sections or [{"body": ""}])
+
+
+def _build_pdf_document(title: str, sections: list[dict[str, Any]]) -> bytes:
     try:
         from reportlab.lib.pagesizes import A4
         from reportlab.pdfbase import pdfmetrics
@@ -632,23 +794,32 @@ def _build_pdf(chapter: dict[str, Any]) -> bytes:
     margin = 54
     y = page_height - margin
 
-    pdf.setFont(font_name, 16)
-    pdf.drawString(margin, y, chapter["title"])
+    def draw_line(text: str, size: int, leading: int) -> None:
+        nonlocal y
 
-    y -= 32
-    pdf.setFont(font_name, 11)
+        if y < margin:
+            pdf.showPage()
+            y = page_height - margin
 
-    for paragraph in ((chapter.get("body") or "").splitlines() or [""]):
-        for line in _wrap_line(paragraph, 88):
-            if y < margin:
-                pdf.showPage()
-                pdf.setFont(font_name, 11)
-                y = page_height - margin
+        pdf.setFont(font_name, size)
+        pdf.drawString(margin, y, text)
+        y -= leading
 
-            pdf.drawString(margin, y, line)
-            y -= 16
+    draw_line(title, 16, 32)
 
-        y -= 8
+    for section in sections:
+        section_title = section.get("title")
+        if section_title:
+            y -= 4
+            for line in _wrap_line(section_title, 82):
+                draw_line(line, 13, 18)
+            y -= 6
+
+        for paragraph in ((section.get("body") or "").splitlines() or [""]):
+            for line in _wrap_line(paragraph, 88):
+                draw_line(line, 11, 16)
+
+            y -= 8
 
     pdf.save()
     return buffer.getvalue()
@@ -679,6 +850,21 @@ def _ascii_filename(filename: str) -> str:
 
     cleaned = cleaned.strip(" ._")[:120]
     return f"{cleaned or 'chapter'}{suffix}"
+
+
+def _archive_filename(value: str, fallback: str) -> str:
+    cleaned = "".join(
+        ch if ord(ch) >= 32 and ch not in '\\/:*?"<>|' else "_"
+        for ch in value
+    )
+    return cleaned.strip(" ._")[:120] or fallback
+
+
+def _project_chapters(project: dict[str, Any]) -> list[dict[str, Any]]:
+    return sorted(
+        project.get("chapters", []),
+        key=lambda chapter: (chapter.get("sort_order") or 0, chapter.get("id") or 0),
+    )
 
 
 def _wrap_line(text: str, max_chars: int) -> list[str]:

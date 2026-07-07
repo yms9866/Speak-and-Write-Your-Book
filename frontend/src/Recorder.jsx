@@ -1,63 +1,44 @@
-import { Mic, Radio, Square, Upload, Wifi, WifiOff } from "lucide-react";
+import { Mic, Square, Wifi, WifiOff } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { WS_BASE, transcribeChapterAudio, warmTranscriber } from "./api";
 
-// Live Draft chunks. Use 6-8 seconds for Amharic.
-// Short 1-2 second chunks are usually too weak for Amharic on CPU.
 const LIVE_CHUNK_MS = 6000;
 
-export function Recorder({
-  chapterId,
-  mode,
-  onLiveTranscript,
-  onBatchTranscript,
-  onRecording,
-  onStatus,
-  disabled,
-}) {
+export function Recorder({ chapterId, mode, onLiveTranscript, onBatchTranscript, onRecording, onStatus, disabled }) {
   const [recording, setRecording] = useState(false);
-  const [status, setStatus] = useState("idle");
-  const [detail, setDetail] = useState("");
-  const [sentCount, setSentCount] = useState(0);
-  const [textCount, setTextCount] = useState(0);
+  const [status, setStatus] = useState("Ready");
+  const [elapsed, setElapsed] = useState(0);
   const [socketOnline, setSocketOnline] = useState(false);
 
   const streamRef = useRef(null);
   const socketRef = useRef(null);
-
   const fullRecorderRef = useRef(null);
   const fullAudioPartsRef = useRef([]);
-
   const chunkRecorderRef = useRef(null);
   const chunkTimerRef = useRef(null);
-
+  const elapsedTimerRef = useRef(null);
   const shouldRecordRef = useRef(false);
+  const startedAtRef = useRef(0);
   const mimeTypeRef = useRef("");
 
   async function start() {
-    if (!chapterId || recording) {
-      return;
-    }
+    if (!chapterId || recording) return;
 
-    setStatus(mode === "live" ? "starting live draft" : "starting high quality recording");
-    setDetail("");
-    setSentCount(0);
-    setTextCount(0);
+    setStatus(mode === "live" ? "Starting live preview" : "Starting recording");
+    setElapsed(0);
     fullAudioPartsRef.current = [];
     shouldRecordRef.current = true;
 
     const mimeType = pickMimeType();
     mimeTypeRef.current = mimeType || "audio/webm";
 
-    // Only warm up Whisper for Live Draft.
-    // Gemini High Quality does not need warmup.
     if (mode === "live") {
       try {
         await warmTranscriber();
       } catch (error) {
-        setStatus("live engine unavailable");
-        setDetail(error?.message || "Could not warm up live transcriber.");
+        setStatus("Live preview unavailable");
+        onStatus?.(error?.message || "Could not warm up live preview.");
         shouldRecordRef.current = false;
         return;
       }
@@ -74,49 +55,39 @@ export function Recorder({
       });
 
       streamRef.current = stream;
-      startFullRecorder(stream, mimeType);
+      startedAtRef.current = Date.now();
+      elapsedTimerRef.current = window.setInterval(() => {
+        setElapsed(Math.floor((Date.now() - startedAtRef.current) / 1000));
+      }, 500);
 
-      if (mode === "live") {
-        startLiveSocket(stream, mimeType);
-      }
+      startFullRecorder(stream, mimeType);
+      if (mode === "live") startLiveSocket(stream, mimeType);
 
       setRecording(true);
-      setStatus(mode === "live" ? "live recording" : "recording");
-      onStatus?.(mode === "live" ? "Live Draft started" : "Recording started");
+      setStatus(mode === "live" ? "Live preview" : "Recording");
+      onStatus?.(mode === "live" ? "Live preview started" : "Recording started");
     } catch (error) {
       shouldRecordRef.current = false;
-      setStatus("microphone blocked");
-      setDetail(error?.message || "");
+      setStatus("Microphone blocked");
+      onStatus?.(error?.message || "Microphone access failed.");
       cleanupStream();
     }
   }
 
   function startFullRecorder(stream, mimeType) {
-    const options = mimeType ? { mimeType } : undefined;
-    const recorder = new MediaRecorder(stream, options);
-
+    const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
     fullRecorderRef.current = recorder;
 
     recorder.ondataavailable = (event) => {
-      if (event.data?.size) {
-        fullAudioPartsRef.current.push(event.data);
-      }
+      if (event.data?.size) fullAudioPartsRef.current.push(event.data);
     };
 
-    recorder.onstop = () => {
-      finishRecording();
-    };
-
+    recorder.onstop = () => finishRecording();
     recorder.start();
   }
 
   function startLiveSocket(stream, mimeType) {
-    const socket = new WebSocket(
-      `${WS_BASE}/ws/transcribe?chapter_id=${chapterId}&mime_type=${encodeURIComponent(
-        mimeTypeRef.current,
-      )}&persist=false`,
-    );
-
+    const socket = new WebSocket(`${WS_BASE}/ws/transcribe?chapter_id=${chapterId}&mime_type=${encodeURIComponent(mimeTypeRef.current)}&persist=false`);
     socketRef.current = socket;
 
     socket.onopen = () => {
@@ -126,140 +97,93 @@ export function Recorder({
 
     socket.onmessage = (event) => {
       let payload;
-
-      try {
-        payload = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
-      if (payload.type === "status") {
-        setStatus(payload.transcriber?.loaded ? "live ready" : "waiting for live model");
-        setDetail(payload.transcriber?.error || "");
-      }
+      try { payload = JSON.parse(event.data); } catch { return; }
 
       if (payload.type === "transcript") {
         if (payload.text) {
-          onLiveTranscript(payload.text, payload);
-          setTextCount((count) => count + 1);
-          setStatus("live text added");
-          setDetail("");
+          onLiveTranscript?.(payload.text, payload);
+          setStatus("Live text added");
         } else if (payload.detail) {
-          setStatus(payload.status || "listening");
-          setDetail(payload.detail);
+          setStatus(payload.status || "Listening");
         }
       }
 
       if (payload.type === "error") {
-        setStatus("live transcription error");
-        setDetail(payload.detail || payload.message || "");
+        setStatus("Live error");
+        onStatus?.(payload.detail || payload.message || "Live transcription failed.");
       }
     };
 
-    socket.onclose = () => {
-      setSocketOnline(false);
-    };
-
+    socket.onclose = () => setSocketOnline(false);
     socket.onerror = () => {
       setSocketOnline(false);
-      setStatus("socket error");
-      setDetail("Could not connect to live transcription socket.");
+      setStatus("Socket error");
+      onStatus?.("Could not connect to live preview socket.");
     };
   }
 
   function startNextLiveChunk(stream, socket, mimeType) {
-    if (!shouldRecordRef.current || socket.readyState !== WebSocket.OPEN) {
-      return;
-    }
+    if (!shouldRecordRef.current || socket.readyState !== WebSocket.OPEN) return;
 
-    const options = mimeType ? { mimeType } : undefined;
-    const recorder = new MediaRecorder(stream, options);
-
+    const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
     chunkRecorderRef.current = recorder;
 
     recorder.ondataavailable = async (event) => {
-      if (!event.data?.size || socket.readyState !== WebSocket.OPEN) {
-        return;
-      }
-
+      if (!event.data?.size || socket.readyState !== WebSocket.OPEN) return;
       socket.send(await event.data.arrayBuffer());
-      setSentCount((count) => count + 1);
-      setStatus("sent live chunk");
+      setStatus("Listening");
     };
 
     recorder.onstop = () => {
       clearChunkTimer();
-
-      if (shouldRecordRef.current) {
-        startNextLiveChunk(stream, socket, mimeType);
-      }
+      if (shouldRecordRef.current) startNextLiveChunk(stream, socket, mimeType);
     };
 
     recorder.start();
-
     chunkTimerRef.current = window.setTimeout(() => {
-      if (recorder.state === "recording") {
-        recorder.stop();
-      }
+      if (recorder.state === "recording") recorder.stop();
     }, LIVE_CHUNK_MS);
   }
 
   function stop() {
-    if (!recording) {
-      return;
-    }
+    if (!recording) return;
 
     shouldRecordRef.current = false;
     setRecording(false);
-    setStatus(mode === "live" ? "stopping live draft" : "transcribing with Gemini");
+    setStatus(mode === "live" ? "Stopping" : "Transcribing");
     clearChunkTimer();
+    clearElapsedTimer();
 
-    if (chunkRecorderRef.current?.state === "recording") {
-      chunkRecorderRef.current.stop();
-    }
+    if (chunkRecorderRef.current?.state === "recording") chunkRecorderRef.current.stop();
 
     try {
-      if (socketRef.current?.readyState === WebSocket.OPEN) {
-        socketRef.current.send(JSON.stringify({ type: "stop" }));
-      }
+      if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ type: "stop" }));
     } catch {
-      // Ignore close errors.
+      // ignore
     }
 
-    setTimeout(() => {
-      socketRef.current?.close();
-    }, 100);
+    setTimeout(() => socketRef.current?.close(), 100);
 
-    if (fullRecorderRef.current?.state === "recording") {
-      fullRecorderRef.current.stop();
-    } else {
-      finishRecording();
-    }
+    if (fullRecorderRef.current?.state === "recording") fullRecorderRef.current.stop();
+    else finishRecording();
   }
 
   async function finishRecording() {
-    const blob = new Blob(fullAudioPartsRef.current, {
-      type: mimeTypeRef.current,
-    });
-
+    const blob = new Blob(fullAudioPartsRef.current, { type: mimeTypeRef.current });
     cleanupStream();
+    clearElapsedTimer();
 
     if (!blob.size) {
-      setStatus("no audio");
+      setStatus("No audio");
       return;
     }
 
-    onRecording?.(blob, {
-      mimeType: mimeTypeRef.current,
-      parts: fullAudioPartsRef.current.length,
-    });
+    onRecording?.(blob, { mimeType: mimeTypeRef.current, parts: fullAudioPartsRef.current.length });
 
-    // High Quality mode: upload full recording and transcribe using Gemini.
     if (mode === "batch") {
       try {
-        setStatus("uploading to Gemini");
-        onStatus?.("Uploading full audio for Gemini transcription...");
-
+        setStatus("Gemini is transcribing");
+        onStatus?.("Gemini is transcribing the full recording...");
         const result = await transcribeChapterAudio(chapterId, blob, {
           append: true,
           saveRecording: true,
@@ -267,18 +191,15 @@ export function Recorder({
           engine: "gemini",
           filename: "recording.webm",
         });
-
         onBatchTranscript?.(result);
-        setStatus("Gemini transcription ready");
-        onStatus?.("Gemini transcription completed");
+        setStatus("Done");
       } catch (error) {
-        setStatus("Gemini transcription failed");
-        setDetail(error?.message || "Could not transcribe full audio.");
-        onStatus?.(error?.message || "Could not transcribe full audio.");
+        setStatus("Failed");
+        onStatus?.(error?.message || "Gemini transcription failed.");
       }
     } else {
-      setStatus("idle");
-      onStatus?.("Live Draft stopped. Audio is ready to save/download.");
+      setStatus("Ready");
+      onStatus?.("Live preview stopped. Audio is ready to save/download.");
     }
   }
 
@@ -289,61 +210,41 @@ export function Recorder({
     }
   }
 
+  function clearElapsedTimer() {
+    if (elapsedTimerRef.current) {
+      window.clearInterval(elapsedTimerRef.current);
+      elapsedTimerRef.current = null;
+    }
+  }
+
   function cleanupStream() {
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
   }
 
   return (
-    <div className="recorder">
-      <button
-        className={recording ? "record-button active" : "record-button"}
-        onClick={recording ? stop : start}
-        disabled={disabled}
-      >
+    <div className="recorder-compact">
+      <button className={recording ? "record-pill recording" : "record-pill"} onClick={recording ? stop : start} disabled={disabled} type="button">
         {recording ? <Square size={18} /> : <Mic size={18} />}
-        <span>
-          {recording ? "Stop" : mode === "live" ? "Speak Live" : "Record"}
-        </span>
+        <span>{recording ? "Stop" : "Record"}</span>
       </button>
 
-      <div className="recorder-meta">
-        <span className={recording ? "pulse-dot live" : "pulse-dot"} />
-        <span title={detail}>{detail ? `${status}: ${detail}` : status}</span>
+      <div className="recording-state">
+        <span className={recording ? "live-dot active" : "live-dot"} />
+        <span>{recording ? formatTime(elapsed) : status}</span>
+        {mode === "live" && <span title={socketOnline ? "Live preview connected" : "Live preview offline"}>{socketOnline ? <Wifi size={14} /> : <WifiOff size={14} />}</span>}
       </div>
-
-      {mode === "live" ? (
-        <>
-          <div className="recorder-meta" title="Live chunks sent to backend">
-            <Radio size={15} />
-            <span>sent {sentCount}</span>
-          </div>
-
-          <div className="recorder-meta" title="Live transcript chunks returned">
-            <span>text {textCount}</span>
-          </div>
-
-          <div className="recorder-meta" title={socketOnline ? "Connected" : "Offline"}>
-            {socketOnline ? <Wifi size={15} /> : <WifiOff size={15} />}
-          </div>
-        </>
-      ) : (
-        <div className="recorder-meta" title="High Quality Gemini mode">
-          <Upload size={15} />
-          <span>Gemini after stop</span>
-        </div>
-      )}
     </div>
   );
 }
 
 function pickMimeType() {
-  const options = [
-    "audio/webm;codecs=opus",
-    "audio/webm",
-    "audio/ogg;codecs=opus",
-    "audio/mp4",
-  ];
-
+  const options = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
   return options.find((type) => MediaRecorder.isTypeSupported(type)) || "";
+}
+
+function formatTime(totalSeconds) {
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }

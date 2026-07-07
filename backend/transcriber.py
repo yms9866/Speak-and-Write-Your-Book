@@ -29,6 +29,22 @@ RELIGIOUS_TERM_FIXES: dict[str, str] = {
     "ፀሎት": "ጸሎት",
 }
 
+EDIT_STRENGTH_RULES = {
+    "light": "Fix only punctuation, spacing, repeated words, and obvious spelling. Do not restructure sentences.",
+    "standard": "Fix punctuation, spelling, grammar, paragraphing, and small sentence flow issues while preserving voice.",
+    "strong": "Improve readability and paragraph flow. Remove unnecessary filler words, but do not add new ideas.",
+    "rewrite": "Turn spoken dictation into polished written Amharic while preserving meaning and adding no new ideas.",
+}
+
+WRITING_MODE_RULES = {
+    "raw": "Keep the text close to the original spoken transcript.",
+    "notes": "Organize the content into clear notes when helpful.",
+    "chapter": "Shape the transcript into readable book-chapter style prose.",
+    "teaching": "Organize the content like a lesson or sermon, with clear flow.",
+    "summary": "Create a concise summary of the transcript while preserving the main message.",
+}
+
+
 
 @dataclass
 class TranscriptionResult:
@@ -476,16 +492,34 @@ def is_likely_bad_transcript(text: str) -> bool:
     return any(phrase in lower for phrase in bad_phrases)
 
 
-def suggest_corrections(text: str) -> dict[str, Any]:
+def suggest_corrections(
+    text: str,
+    *,
+    edit_strength: str = "standard",
+    writing_mode: str = "raw",
+    protected_terms: list[str] | None = None,
+) -> dict[str, Any]:
     text = text or ""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    protected_terms = clean_protected_terms(protected_terms)
 
     print("GEMINI_API_KEY loaded:", bool(api_key), flush=True)
+    print(
+        f"[GEMINI-EDIT] options edit_strength={edit_strength}, "
+        f"writing_mode={writing_mode}, protected_terms={len(protected_terms)}",
+        flush=True,
+    )
 
     if api_key:
         try:
             print("[GEMINI-EDIT] suggestion", flush=True)
-            return suggest_corrections_with_gemini(text, api_key)
+            return suggest_corrections_with_gemini(
+                text,
+                api_key,
+                edit_strength=edit_strength,
+                writing_mode=writing_mode,
+                protected_terms=protected_terms,
+            )
 
         except Exception as exc:  # noqa: BLE001
             fallback = suggest_corrections_locally(text)
@@ -500,31 +534,50 @@ def suggest_corrections(text: str) -> dict[str, Any]:
     return result
 
 
-def suggest_corrections_with_gemini(text: str, api_key: str) -> dict[str, Any]:
+def suggest_corrections_with_gemini(
+    text: str,
+    api_key: str,
+    *,
+    edit_strength: str = "standard",
+    writing_mode: str = "raw",
+    protected_terms: list[str] | None = None,
+) -> dict[str, Any]:
     model = os.getenv("GEMINI_TEXT_MODEL", os.getenv("GEMINI_AUDIO_MODEL", "gemini-3.5-flash"))
+    edit_strength = normalize_option(edit_strength, EDIT_STRENGTH_RULES, "standard")
+    writing_mode = normalize_option(writing_mode, WRITING_MODE_RULES, "raw")
+    protected_terms = clean_protected_terms(protected_terms)
 
     pre_corrected_text, local_suggestions = apply_custom_term_fixes(text)
+    protected_terms_prompt = "\n".join(f"- {term}" for term in protected_terms) or "- None"
 
     prompt = f"""
-You are a professional Amharic editor for book writers.
+You are a professional Amharic editor for QalFlow, an Amharic voice-writing app.
 
-The user dictated Amharic speech. Improve it carefully.
+The user dictated Amharic speech. Improve it according to these selected controls.
 
-Rules:
-1. Preserve meaning. Do not add new ideas, facts, dates, or explanations.
+EDIT STRENGTH: {edit_strength}
+{EDIT_STRENGTH_RULES[edit_strength]}
+
+WRITING MODE: {writing_mode}
+{WRITING_MODE_RULES[writing_mode]}
+
+PROTECTED TERMS:
+Gemini should not change these terms unless the transcript clearly contains a wrong spelling of the same term:
+{protected_terms_prompt}
+
+General rules:
+1. Preserve meaning. Do not add new ideas, facts, dates, names, Bible references, or explanations.
 2. Keep Amharic in Ethiopic script.
-3. Fix punctuation, spelling, repeated words, grammar, sentence flow, and paragraphing.
-4. Use Ethiopian punctuation where natural: ። ፣ ፤ ፥
-5. Do not over-polish. Keep the author's natural voice.
-6. Return every change separately for approve/reject UI.
-7. Each change must include the exact original phrase that appears in the raw text.
-8. Prefer word-level or phrase-level changes. Avoid full paragraph rewrites.
-9. Do not change correct Amharic words just for style.
-10. Correct church/Bible/Orthodox terms carefully.
-11. Collapse multiple spaces.
-12. Never return a change where original and replacement are identical.
-13. If no correction is needed, return correctedText equal to the input and changes as [].
-14. Return ONLY valid JSON. No markdown.
+3. Use Ethiopian punctuation where natural: ። ፣ ፤ ፥
+4. Return every change separately for approve/reject UI.
+5. Each change must include the exact original phrase that appears in the raw text.
+6. Prefer word-level or phrase-level changes. Avoid full paragraph rewrites unless edit strength is rewrite or writing mode requires it.
+7. Do not change correct Amharic words just for style.
+8. Correct church/Bible/Orthodox terms carefully.
+9. Collapse multiple spaces.
+10. Never return a change where original and replacement are identical.
+11. If no correction is needed, return correctedText equal to the input and changes as [].
+12. Return ONLY valid JSON. No markdown.
 
 Important religious vocabulary:
 ልዑል, እግዚአብሔር, ቤተ ክርስቲያን, ማኅበር, ጸሎት, ቅዱስ, ቅድስት, ወንጌል, ሐዋርያ
@@ -535,7 +588,7 @@ Return schema:
   "changes": [
     {{
       "id": "c1",
-      "type": "punctuation | spelling | grammar | paragraph | repeated_word | wording | spacing | religious_term",
+      "type": "punctuation | spelling | grammar | paragraph | repeated_word | wording | spacing | religious_term | structure",
       "label": "short label",
       "original": "exact original phrase",
       "replacement": "replacement phrase",
@@ -550,32 +603,25 @@ Raw text:
 """.strip()
 
     payload = {
-        "contents": [
-            {
-                "parts": [
-                    {
-                        "text": prompt,
-                    }
-                ]
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.15,
-            "responseMimeType": "application/json",
-        },
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"},
     }
 
-    # generateContent remains fine for text correction.
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    response = requests.post(
-        url,
-        params={"key": api_key},
-        json=payload,
-        timeout=60,
+    read_timeout = gemini_edit_timeout_seconds(len(pre_corrected_text))
+    print(
+        f"[GEMINI-EDIT] request chars={len(pre_corrected_text)} timeout={read_timeout:.0f}s",
+        flush=True,
     )
-    response.raise_for_status()
-    data = response.json()
+    response = requests.post(url, params={"key": api_key}, json=payload, timeout=(15, read_timeout))
 
+    if not response.ok:
+        safe_error = response.text[:700]
+        raise RuntimeError(
+            f"Gemini text correction failed: HTTP {response.status_code}: {safe_error}"
+        )
+
+    data = response.json()
     content = (
         data.get("candidates", [{}])[0]
         .get("content", {})
@@ -584,27 +630,31 @@ Raw text:
     )
 
     parsed = json.loads(strip_json_fence(content))
-
-    corrected_text = str(
-        parsed.get("correctedText")
-        or parsed.get("corrected_text")
-        or pre_corrected_text
-    )
-
+    corrected_text = str(parsed.get("correctedText") or parsed.get("corrected_text") or pre_corrected_text)
     changes = parsed.get("changes") or parsed.get("suggestions") or []
     gemini_suggestions = normalize_gemini_changes(changes)
     all_suggestions = local_suggestions + gemini_suggestions
 
-    cleaned = clean_correction_result(
-        raw_text=text,
-        corrected_text=corrected_text,
-        suggestions=all_suggestions,
-    )
+    cleaned = clean_correction_result(raw_text=text, corrected_text=corrected_text, suggestions=all_suggestions)
 
     return {
         "provider": "gemini",
+        "editStrength": edit_strength,
+        "writingMode": writing_mode,
+        "protectedTerms": protected_terms,
         **cleaned,
     }
+
+
+def gemini_edit_timeout_seconds(text_length: int) -> float:
+    configured = os.getenv("GEMINI_EDIT_TIMEOUT_SECONDS", "").strip()
+    if configured:
+        try:
+            return max(30.0, float(configured))
+        except ValueError:
+            pass
+
+    return min(300.0, max(90.0, 60.0 + (text_length / 75.0)))
 
 
 def normalize_gemini_changes(changes: list[Any]) -> list[dict[str, Any]]:
@@ -614,43 +664,28 @@ def normalize_gemini_changes(changes: list[Any]) -> list[dict[str, Any]]:
         if not isinstance(change, dict):
             continue
 
-        original = str(
-            change.get("original")
-            or change.get("original_text")
-            or change.get("before")
-            or ""
-        )
-        replacement = str(
-            change.get("replacement")
-            or change.get("suggested")
-            or change.get("suggested_text")
-            or change.get("after")
-            or ""
-        )
+        original = str(change.get("original") or change.get("original_text") or change.get("before") or "")
+        replacement = str(change.get("replacement") or change.get("suggested") or change.get("suggested_text") or change.get("after") or "")
 
         if not original and not replacement:
             continue
 
         change_type = str(change.get("type") or "edit")
-
-        normalized_changes.append(
-            {
-                "id": str(change.get("id") or change.get("change_id") or f"c{index}"),
-                "type": change_type,
-                "label": str(change.get("label") or label_for_type(change_type)),
-                "original": original,
-                "replacement": replacement,
-                "reason": str(change.get("reason") or "Suggested by Gemini."),
-                "confidence": change.get("confidence"),
-            }
-        )
+        normalized_changes.append({
+            "id": str(change.get("id") or change.get("change_id") or f"c{index}"),
+            "type": change_type,
+            "label": str(change.get("label") or label_for_type(change_type)),
+            "original": original,
+            "replacement": replacement,
+            "reason": str(change.get("reason") or "Suggested by Gemini."),
+            "confidence": change.get("confidence"),
+        })
 
     return normalized_changes
 
 
 def suggest_corrections_locally(text: str) -> dict[str, Any]:
     text = text or ""
-
     term_corrected, term_suggestions = apply_custom_term_fixes(text)
     corrected = normalize_amharic_text(term_corrected)
 
@@ -658,39 +693,30 @@ def suggest_corrections_locally(text: str) -> dict[str, Any]:
     suggestions.extend(term_suggestions)
 
     if has_repeated_spaces(text):
-        suggestions.append(
-            {
-                "id": "spacing-1",
-                "type": "spacing",
-                "label": "Spacing",
-                "original": text,
-                "replacement": normalize_spaces(text),
-                "reason": "Collapsed multiple spaces between words.",
-                "confidence": 0.95,
-            }
-        )
+        suggestions.append({
+            "id": "spacing-1",
+            "type": "spacing",
+            "label": "Spacing",
+            "original": text,
+            "replacement": normalize_spaces(text),
+            "reason": "Collapsed multiple spaces between words.",
+            "confidence": 0.95,
+        })
 
     suggestions.extend(repeated_word_suggestions(text))
 
-    if normalize_for_compare(corrected) != normalize_for_compare(text):
-        if not suggestions:
-            suggestions.append(
-                {
-                    "id": "normalize",
-                    "type": "punctuation",
-                    "label": "Normalize punctuation",
-                    "original": text,
-                    "replacement": corrected,
-                    "reason": "Spacing, repeated words, and Ethiopic punctuation were normalized.",
-                    "confidence": 0.75,
-                }
-            )
+    if normalize_for_compare(corrected) != normalize_for_compare(text) and not suggestions:
+        suggestions.append({
+            "id": "normalize",
+            "type": "punctuation",
+            "label": "Normalize punctuation",
+            "original": text,
+            "replacement": corrected,
+            "reason": "Spacing, repeated words, and Ethiopic punctuation were normalized.",
+            "confidence": 0.75,
+        })
 
-    return clean_correction_result(
-        raw_text=text,
-        corrected_text=corrected,
-        suggestions=suggestions,
-    )
+    return clean_correction_result(raw_text=text, corrected_text=corrected, suggestions=suggestions)
 
 
 def apply_custom_term_fixes(text: str) -> tuple[str, list[dict[str, Any]]]:
@@ -700,45 +726,35 @@ def apply_custom_term_fixes(text: str) -> tuple[str, list[dict[str, Any]]]:
     for index, (wrong, right) in enumerate(RELIGIOUS_TERM_FIXES.items(), start=1):
         if wrong in corrected:
             corrected = corrected.replace(wrong, right)
-            suggestions.append(
-                {
-                    "id": f"term-{index}",
-                    "type": "religious_term",
-                    "label": "Religious term",
-                    "original": wrong,
-                    "replacement": right,
-                    "reason": "Corrected a common Amharic religious/church term transcription error.",
-                    "confidence": 0.95,
-                }
-            )
+            suggestions.append({
+                "id": f"term-{index}",
+                "type": "religious_term",
+                "label": "Religious term",
+                "original": wrong,
+                "replacement": right,
+                "reason": "Corrected a common Amharic religious/church term transcription error.",
+                "confidence": 0.95,
+            })
 
     return corrected, suggestions
 
 
 def repeated_word_suggestions(text: str) -> list[dict[str, Any]]:
     suggestions: list[dict[str, Any]] = []
-
-    matches = re.finditer(
-        r"(?P<word>[^\s።፣፤፥!?]+)\s+(?P=word)(?=$|\s|[።፣፤፥!?])",
-        text,
-    )
+    matches = re.finditer(r"(?P<word>[^\s።፣፤፥!?]+)\s+(?P=word)(?=$|\s|[።፣፤፥!?])", text)
 
     for index, match in enumerate(matches, start=1):
         phrase = match.group(0)
         word = match.group("word")
-
-        suggestions.append(
-            {
-                "id": f"repeat-{index}",
-                "type": "repeated_word",
-                "label": "Repeated word",
-                "original": phrase,
-                "replacement": word,
-                "reason": "Removed an accidental repeated word.",
-                "confidence": 0.9,
-            }
-        )
-
+        suggestions.append({
+            "id": f"repeat-{index}",
+            "type": "repeated_word",
+            "label": "Repeated word",
+            "original": phrase,
+            "replacement": word,
+            "reason": "Removed an accidental repeated word.",
+            "confidence": 0.9,
+        })
         if index >= 8:
             break
 
@@ -749,15 +765,9 @@ def has_repeated_spaces(text: str) -> bool:
     return bool(re.search(r"[ \t]{2,}", text))
 
 
-def clean_correction_result(
-    raw_text: str,
-    corrected_text: str,
-    suggestions: list[dict[str, Any]],
-) -> dict[str, Any]:
+def clean_correction_result(raw_text: str, corrected_text: str, suggestions: list[dict[str, Any]]) -> dict[str, Any]:
     raw_text = raw_text or ""
-    corrected_text = corrected_text or raw_text
-
-    corrected_text = normalize_spaces(corrected_text)
+    corrected_text = normalize_spaces(corrected_text or raw_text)
     raw_normalized = normalize_for_compare(raw_text)
     corrected_normalized = normalize_for_compare(corrected_text)
 
@@ -770,55 +780,35 @@ def clean_correction_result(
 
         if not original and not replacement:
             continue
-
         if normalize_for_compare(original) == normalize_for_compare(replacement):
             continue
 
         item_type = str(item.get("type") or "edit")
-
-        if (
-            item_type not in {"spacing", "paragraph"}
-            and original
-            and original not in raw_text
-            and original not in normalize_spaces(raw_text)
-        ):
+        if item_type not in {"spacing", "paragraph", "structure", "rewrite"} and original and original not in raw_text and original not in normalize_spaces(raw_text):
             continue
 
         key = (item_type, original, replacement)
         if key in seen:
             continue
-
         seen.add(key)
 
-        cleaned.append(
-            {
-                "id": str(item.get("id") or f"c{index}"),
-                "type": item_type,
-                "label": str(item.get("label") or label_for_type(item_type)),
-                "original": original,
-                "replacement": replacement,
-                "reason": str(item.get("reason") or "Suggested correction."),
-                "confidence": item.get("confidence"),
-            }
-        )
+        cleaned.append({
+            "id": str(item.get("id") or f"c{index}"),
+            "type": item_type,
+            "label": str(item.get("label") or label_for_type(item_type)),
+            "original": original,
+            "replacement": replacement,
+            "reason": str(item.get("reason") or "Suggested correction."),
+            "confidence": item.get("confidence"),
+        })
 
     if raw_normalized == corrected_normalized:
-        return {
-            "correctedText": corrected_normalized,
-            "suggestions": [],
-        }
+        return {"correctedText": corrected_normalized, "suggestions": []}
 
-    return {
-        "correctedText": corrected_text,
-        "suggestions": cleaned,
-    }
+    return {"correctedText": corrected_text, "suggestions": cleaned}
 
 
-def apply_suggestions(
-    text: str,
-    suggestions: list[dict[str, Any]],
-    approved_ids: list[str],
-) -> dict[str, Any]:
+def apply_suggestions(text: str, suggestions: list[dict[str, Any]], approved_ids: list[str]) -> dict[str, Any]:
     approved = set(approved_ids)
     final_text = text or ""
     applied: list[dict[str, Any]] = []
@@ -827,21 +817,13 @@ def apply_suggestions(
         suggestion_id = str(suggestion.get("id") or "")
         if suggestion_id not in approved:
             continue
-
         original = str(suggestion.get("original") or "")
         replacement = str(suggestion.get("replacement") or "")
-
-        if not original:
-            continue
-
-        if original in final_text:
+        if original and original in final_text:
             final_text = final_text.replace(original, replacement, 1)
             applied.append(suggestion)
 
-    return {
-        "text": final_text,
-        "applied": applied,
-    }
+    return {"text": final_text, "applied": applied}
 
 
 def strip_json_fence(value: str) -> str:
@@ -862,10 +844,29 @@ def label_for_type(value: Any) -> str:
         "repeated_word": "Repeated word",
         "spacing": "Spacing",
         "religious_term": "Religious term",
+        "structure": "Structure",
+        "rewrite": "Rewrite",
         "edit": "Suggested edit",
     }
-
     return labels.get(str(value), "Suggested edit")
+
+
+def clean_protected_terms(terms: list[str] | None) -> list[str]:
+    if not terms:
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for term in terms:
+        value = normalize_spaces(str(term))
+        if value and value not in seen:
+            cleaned.append(value)
+            seen.add(value)
+    return cleaned[:60]
+
+
+def normalize_option(value: str, allowed: dict[str, str], fallback: str) -> str:
+    value = str(value or "").strip().lower()
+    return value if value in allowed else fallback
 
 
 _TRANSCRIBER = FasterWhisperTranscriber()

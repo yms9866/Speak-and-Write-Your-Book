@@ -45,6 +45,7 @@ def init_db() -> None:
                 body TEXT NOT NULL DEFAULT '',
                 recording_path TEXT,
                 recording_mime_type TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -67,6 +68,8 @@ def init_db() -> None:
 
         _ensure_column(db, "chapters", "recording_path", "TEXT")
         _ensure_column(db, "chapters", "recording_mime_type", "TEXT")
+        _ensure_column(db, "chapters", "sort_order", "INTEGER NOT NULL DEFAULT 0")
+        _backfill_chapter_sort_order(db)
         db.commit()
 
 
@@ -81,6 +84,34 @@ def _ensure_column(
 
     if column_name not in existing:
         db.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+
+
+def _backfill_chapter_sort_order(db: sqlite3.Connection) -> None:
+    project_ids = [
+        row["project_id"]
+        for row in db.execute("SELECT DISTINCT project_id FROM chapters")
+    ]
+
+    for project_id in project_ids:
+        rows = db.execute(
+            """
+            SELECT id
+            FROM chapters
+            WHERE project_id = ?
+            ORDER BY
+                CASE WHEN sort_order IS NULL OR sort_order <= 0 THEN 1 ELSE 0 END,
+                sort_order ASC,
+                updated_at DESC,
+                id DESC
+            """,
+            (project_id,),
+        ).fetchall()
+
+        for index, row in enumerate(rows, start=1):
+            db.execute(
+                "UPDATE chapters SET sort_order = ? WHERE id = ?",
+                (index, row["id"]),
+            )
 
 
 def ensure_seed_data() -> None:
@@ -125,12 +156,13 @@ def list_projects() -> list[dict[str, Any]]:
                         body,
                         recording_path,
                         recording_mime_type,
+                        sort_order,
                         created_at,
                         updated_at,
                         LENGTH(body) AS body_length
                     FROM chapters
                     WHERE project_id = ?
-                    ORDER BY updated_at DESC, id DESC
+                    ORDER BY sort_order ASC, id ASC
                     """,
                     (project["id"],),
                 )
@@ -187,12 +219,16 @@ def create_chapter(project_id: int, title: str) -> dict[str, Any]:
     now = utc_now()
 
     with connect() as db:
+        sort_order = db.execute(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM chapters WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()["next_order"]
         cursor = db.execute(
             """
-            INSERT INTO chapters (project_id, title, body, created_at, updated_at)
-            VALUES (?, ?, '', ?, ?)
+            INSERT INTO chapters (project_id, title, body, sort_order, created_at, updated_at)
+            VALUES (?, ?, '', ?, ?, ?)
             """,
-            (project_id, title, now, now),
+            (project_id, title, sort_order, now, now),
         )
         db.execute(
             "UPDATE projects SET updated_at = ? WHERE id = ?",
@@ -201,6 +237,39 @@ def create_chapter(project_id: int, title: str) -> dict[str, Any]:
         db.commit()
 
     return get_chapter(cursor.lastrowid) or {"id": cursor.lastrowid, "title": title}
+
+
+def reorder_chapters(project_id: int, chapter_ids: list[int]) -> dict[str, Any] | None:
+    with connect() as db:
+        rows = db.execute(
+            """
+            SELECT id
+            FROM chapters
+            WHERE project_id = ?
+            ORDER BY sort_order ASC, id ASC
+            """,
+            (project_id,),
+        ).fetchall()
+
+        existing_ids = [row["id"] for row in rows]
+
+        if set(chapter_ids) != set(existing_ids) or len(chapter_ids) != len(existing_ids):
+            return None
+
+        now = utc_now()
+        for index, chapter_id in enumerate(chapter_ids, start=1):
+            db.execute(
+                "UPDATE chapters SET sort_order = ? WHERE id = ?",
+                (index, chapter_id),
+            )
+
+        db.execute(
+            "UPDATE projects SET updated_at = ? WHERE id = ?",
+            (now, project_id),
+        )
+        db.commit()
+
+    return next((project for project in list_projects() if project["id"] == project_id), None)
 
 
 def get_chapter(chapter_id: int) -> dict[str, Any] | None:
@@ -246,6 +315,31 @@ def update_chapter(chapter_id: int, title: str, body: str) -> dict[str, Any] | N
             """,
             (chapter_id, current["title"], current.get("body") or "", now),
         )
+        db.execute(
+            """
+            UPDATE chapters
+            SET title = ?, body = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (title, body, now, chapter_id),
+        )
+        db.execute(
+            "UPDATE projects SET updated_at = ? WHERE id = ?",
+            (now, current["project_id"]),
+        )
+        db.commit()
+
+    return get_chapter(chapter_id)
+
+
+def autosave_chapter(chapter_id: int, title: str, body: str) -> dict[str, Any] | None:
+    current = get_chapter(chapter_id)
+    if not current:
+        return None
+
+    now = utc_now()
+
+    with connect() as db:
         db.execute(
             """
             UPDATE chapters
