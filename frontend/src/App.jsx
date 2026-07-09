@@ -1,6 +1,7 @@
 import {
   BookOpen,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -80,6 +81,7 @@ export default function App() {
   const [activeChapterId, setActiveChapterId] = useState(null);
   const [chapterTitle, setChapterTitle] = useState("");
   const [transcript, setTranscript] = useState("");
+  const [bodyHtml, setBodyHtml] = useState("");
   const [versions, setVersions] = useState([]);
 
   const [activeTab, setActiveTab] = useState("write");
@@ -104,6 +106,7 @@ export default function App() {
     if (typeof window === "undefined") return true;
     return !window.matchMedia("(max-width: 1050px)").matches;
   });
+  const [expandedProjectIds, setExpandedProjectIds] = useState(() => new Set());
 
   const [ dialog, setDialog ] = useState( null );
   const autosaveTimerRef = useRef(null);
@@ -120,6 +123,23 @@ export default function App() {
     if (activeChapterId) loadChapter(activeChapterId);
     activeChapterIdRef.current = activeChapterId;
   }, [activeChapterId]);
+
+  useEffect(() => {
+    setExpandedProjectIds((currentIds) => {
+      const validIds = new Set(projects.map((project) => project.id));
+      const nextIds = new Set([...currentIds].filter((id) => validIds.has(id)));
+
+      if (!currentIds.size) {
+        projects.forEach((project) => nextIds.add(project.id));
+      }
+
+      if (activeProjectId && validIds.has(activeProjectId)) {
+        nextIds.add(activeProjectId);
+      }
+
+      return sameIdSet(currentIds, nextIds) ? currentIds : nextIds;
+    });
+  }, [projects, activeProjectId]);
 
   useEffect(() => {
     localStorage.setItem(
@@ -176,11 +196,12 @@ export default function App() {
     setActiveChapterId(chapterId);
   }
 
-  function rememberDraft(chapterId, title, body, dirty = true) {
+  function rememberDraft(chapterId, title, body, htmlValue = plainTextToHtml(body), dirty = true) {
     if (!chapterId) return;
     draftByChapterRef.current.set(chapterId, {
       title: title || "Untitled",
       body,
+      bodyHtml: htmlValue,
       dirty,
     });
   }
@@ -217,10 +238,15 @@ export default function App() {
       const saved = await autosaveChapter(chapterId, {
         title: draft.title || "Untitled",
         body: draft.body,
+        bodyHtml: draft.bodyHtml ?? plainTextToHtml(draft.body),
       });
 
       const latestDraft = draftByChapterRef.current.get(chapterId);
-      if (latestDraft?.title === draft.title && latestDraft?.body === draft.body) {
+      if (
+        latestDraft?.title === draft.title
+        && latestDraft?.body === draft.body
+        && latestDraft?.bodyHtml === draft.bodyHtml
+      ) {
         draftByChapterRef.current.set(chapterId, { ...latestDraft, dirty: false });
       }
 
@@ -249,10 +275,12 @@ export default function App() {
     const draft = draftByChapterRef.current.get(chapterId);
     const title = draft?.title ?? chapter.title;
     const body = draft?.body ?? (chapter.body || "");
+    const htmlValue = draft?.bodyHtml ?? (chapter.body_html || plainTextToHtml(body));
 
-    rememberDraft(chapterId, title, body, draft?.dirty ?? false);
+    rememberDraft(chapterId, title, body, htmlValue, draft?.dirty ?? false);
     setChapterTitle(title);
     setTranscript(body);
+    setBodyHtml(htmlValue);
     setVersions(chapterVersions);
     setReview({ correctedText: "", suggestions: [] });
     setSelectedSuggestionId(null);
@@ -264,14 +292,15 @@ export default function App() {
 
   function handleChapterTitleInput(value) {
     setChapterTitle(value);
-    rememberDraft(activeChapterId, value || "Untitled", transcript);
+    rememberDraft(activeChapterId, value || "Untitled", transcript, bodyHtml);
     updateChapterPreview(activeChapterId, value || "Untitled", transcript);
     scheduleAutosave(activeChapterId);
   }
 
-  function handleTranscriptChange(value) {
+  function handleTranscriptChange(value, htmlValue = plainTextToHtml(value)) {
     setTranscript(value);
-    rememberDraft(activeChapterId, chapterTitle || "Untitled", value);
+    setBodyHtml(htmlValue);
+    rememberDraft(activeChapterId, chapterTitle || "Untitled", value, htmlValue);
     updateChapterPreview(activeChapterId, chapterTitle || "Untitled", value);
     scheduleAutosave(activeChapterId);
   }
@@ -285,8 +314,32 @@ export default function App() {
 
   async function handleSelectChapter(chapter) {
     await flushActiveDraft();
+    const ownerProject = projects.find((project) => (
+      project.id === chapter.project_id
+      || project.chapters?.some((item) => item.id === chapter.id)
+    ));
+    if (ownerProject) setActiveProjectId(ownerProject.id);
     setActiveChapterId(chapter.id);
     closeLibraryOnSmallScreen();
+  }
+
+  async function handleOpenProject(project) {
+    await flushActiveDraft();
+    setExpandedProjectIds((currentIds) => new Set(currentIds).add(project.id));
+    setActiveProjectId(project.id);
+    setActiveChapterId(project.chapters?.[0]?.id ?? null);
+  }
+
+  function toggleProjectExpanded(projectId) {
+    setExpandedProjectIds((currentIds) => {
+      const nextIds = new Set(currentIds);
+      if (nextIds.has(projectId)) {
+        nextIds.delete(projectId);
+      } else {
+        nextIds.add(projectId);
+      }
+      return nextIds;
+    });
   }
 
   function handleNewProject() {
@@ -302,6 +355,7 @@ export default function App() {
 
       setActiveProjectId(project.id);
       setActiveChapterId(chapter.id);
+      setExpandedProjectIds((currentIds) => new Set(currentIds).add(project.id));
       await loadProjects(chapter.id);
     },
   });
@@ -332,6 +386,11 @@ function handleDeleteProject(project) {
     confirmLabel: "Delete project",
     onConfirm: async () => {
       await deleteProject(project.id);
+      setExpandedProjectIds((currentIds) => {
+        const nextIds = new Set(currentIds);
+        nextIds.delete(project.id);
+        return nextIds;
+      });
       setActiveProjectId(null);
       setActiveChapterId(null);
       await loadProjects();
@@ -339,8 +398,8 @@ function handleDeleteProject(project) {
   });
 }
 
-function handleNewChapter() {
-  if (!activeProjectId) return;
+function handleNewChapter(projectId = activeProjectId) {
+  if (!projectId) return;
 
   setDialog({
     type: "text",
@@ -349,9 +408,11 @@ function handleNewChapter() {
     defaultValue: "አዲስ ምዕራፍ",
     confirmLabel: "Create",
     onConfirm: async (title) => {
-      const chapter = await createChapter(activeProjectId, title.trim());
+      const chapter = await createChapter(projectId, title.trim());
 
+      setActiveProjectId(projectId);
       setActiveChapterId(chapter.id);
+      setExpandedProjectIds((currentIds) => new Set(currentIds).add(projectId));
       await loadProjects(chapter.id);
     },
   });
@@ -379,6 +440,7 @@ function handleRenameChapter(chapter) {
 }
 
 function handleDeleteChapter(chapter) {
+  const ownerProject = projects.find((project) => project.chapters?.some((item) => item.id === chapter.id));
   setDialog({
     type: "confirm",
     tone: "danger",
@@ -388,29 +450,33 @@ function handleDeleteChapter(chapter) {
     onConfirm: async () => {
       await deleteChapter(chapter.id);
 
-      const remaining = (activeProject?.chapters ?? []).filter(
+      const remaining = (ownerProject?.chapters ?? []).filter(
         (item) => item.id !== chapter.id,
       );
 
-      const nextChapterId = remaining[0]?.id ?? null;
+      const deletedActiveChapter = chapter.id === activeChapterId;
+      const nextChapterId = deletedActiveChapter ? remaining[0]?.id ?? null : activeChapterId;
 
-      setActiveChapterId(nextChapterId);
+      if (deletedActiveChapter) {
+        setActiveProjectId(ownerProject?.id ?? activeProjectId);
+        setActiveChapterId(nextChapterId);
+      }
       await loadProjects(nextChapterId);
     },
   });
 }
 
-  async function handleReorderChapters(nextChapters) {
-    if (!activeProjectId) return;
+  async function handleReorderChapters(projectId, nextChapters) {
+    if (!projectId) return;
 
     const chapterIds = nextChapters.map((chapter) => chapter.id);
     setProjects((currentProjects) => currentProjects.map((project) => (
-      project.id === activeProjectId ? { ...project, chapters: nextChapters } : project
+      project.id === projectId ? { ...project, chapters: nextChapters } : project
     )));
     setNotice("Saving chapter order...");
 
     try {
-      const updatedProject = await reorderProjectChapters(activeProjectId, chapterIds);
+      const updatedProject = await reorderProjectChapters(projectId, chapterIds);
       setProjects((currentProjects) => currentProjects.map((project) => (
         project.id === updatedProject.id ? updatedProject : project
       )));
@@ -430,8 +496,8 @@ function handleDeleteChapter(chapter) {
     setBusy(true);
     setNotice("");
     try {
-      await updateChapter(activeChapterId, { title: chapterTitle || "Untitled", body: transcript });
-      rememberDraft(activeChapterId, chapterTitle || "Untitled", transcript, false);
+      await updateChapter(activeChapterId, { title: chapterTitle || "Untitled", body: transcript, bodyHtml });
+      rememberDraft(activeChapterId, chapterTitle || "Untitled", transcript, bodyHtml, false);
       await Promise.all([loadProjects(activeChapterId), refreshVersions()]);
       setNotice("Saved");
     } catch (error) {
@@ -473,7 +539,9 @@ function handleDeleteChapter(chapter) {
     if (!text) return;
     setTranscript((current) => {
       const next = `${current}${current.trim() ? " " : ""}${text}`;
-      rememberDraft(activeChapterId, chapterTitle || "Untitled", next);
+      const nextHtml = plainTextToHtml(next);
+      setBodyHtml(nextHtml);
+      rememberDraft(activeChapterId, chapterTitle || "Untitled", next, nextHtml);
       updateChapterPreview(activeChapterId, chapterTitle || "Untitled", next);
       scheduleAutosave(activeChapterId);
       return next;
@@ -491,8 +559,11 @@ function handleDeleteChapter(chapter) {
 
   async function handleBatchTranscript(result) {
     pushUndo();
-    setTranscript(result.body || result.text || "");
-    rememberDraft(activeChapterId, chapterTitle || "Untitled", result.body || result.text || "", false);
+    const nextBody = result.body || result.text || "";
+    const nextHtml = plainTextToHtml(nextBody);
+    setTranscript(nextBody);
+    setBodyHtml(nextHtml);
+    rememberDraft(activeChapterId, chapterTitle || "Untitled", nextBody, nextHtml, false);
     setAudioUploaded(Boolean(result.recordingSaved));
     setReview({ correctedText: "", suggestions: [] });
     setSelectedSuggestionId(null);
@@ -517,8 +588,11 @@ function handleDeleteChapter(chapter) {
         filename: file.name || "uploaded-audio",
       });
 
-      setTranscript(result.body || result.text || "");
-      rememberDraft(activeChapterId, chapterTitle || "Untitled", result.body || result.text || "", false);
+      const nextBody = result.body || result.text || "";
+      const nextHtml = plainTextToHtml(nextBody);
+      setTranscript(nextBody);
+      setBodyHtml(nextHtml);
+      rememberDraft(activeChapterId, chapterTitle || "Untitled", nextBody, nextHtml, false);
       setRecordingBlob(file);
       setRecordingMeta({
         mimeType: file.type || "application/octet-stream",
@@ -556,13 +630,14 @@ function handleDeleteChapter(chapter) {
   }
 
   function pushUndo() {
-    setUndoStack((stack) => [{ transcript, review, selectedSuggestionId }, ...stack.slice(0, 29)]);
+    setUndoStack((stack) => [{ transcript, bodyHtml, review, selectedSuggestionId }, ...stack.slice(0, 29)]);
   }
 
   function undo() {
     const [previous, ...rest] = undoStack;
     if (!previous) return;
     setTranscript(previous.transcript);
+    setBodyHtml(previous.bodyHtml ?? plainTextToHtml(previous.transcript));
     setReview(previous.review);
     setSelectedSuggestionId(previous.selectedSuggestionId);
     setUndoStack(rest);
@@ -583,7 +658,11 @@ function handleDeleteChapter(chapter) {
 
       if (next === current) return current;
 
-      rememberDraft(activeChapterId, chapterTitle || "Untitled", next);
+      const nextHtml = suggestion.kind === "full-text" || suggestion.id === "full-text"
+        ? plainTextToHtml(next)
+        : replaceTextInHtml(bodyHtml, suggestion.original, replacement) ?? plainTextToHtml(next);
+      setBodyHtml(nextHtml);
+      rememberDraft(activeChapterId, chapterTitle || "Untitled", next, nextHtml);
       updateChapterPreview(activeChapterId, chapterTitle || "Untitled", next);
       scheduleAutosave(activeChapterId);
       return next;
@@ -610,7 +689,9 @@ function handleDeleteChapter(chapter) {
     if (!review.correctedText) return;
     pushUndo();
     setTranscript(review.correctedText);
-    rememberDraft(activeChapterId, chapterTitle || "Untitled", review.correctedText);
+    const nextHtml = plainTextToHtml(review.correctedText);
+    setBodyHtml(nextHtml);
+    rememberDraft(activeChapterId, chapterTitle || "Untitled", review.correctedText, nextHtml);
     updateChapterPreview(activeChapterId, chapterTitle || "Untitled", review.correctedText);
     scheduleAutosave(activeChapterId);
     setReview({ correctedText: "", suggestions: [] });
@@ -630,6 +711,9 @@ function handleDeleteChapter(chapter) {
     pushUndo();
     setChapterTitle(version.title);
     setTranscript(version.body);
+    const nextHtml = version.body_html || plainTextToHtml(version.body);
+    setBodyHtml(nextHtml);
+    rememberDraft(activeChapterId, version.title, version.body, nextHtml);
     setReview({ correctedText: "", suggestions: [] });
     setSelectedSuggestionId(null);
     setActiveTab("write");
@@ -699,29 +783,21 @@ function handleDeleteChapter(chapter) {
           <div><p>ጸሐፌ ድምጽ</p><h1>ይናገሩ ልጻፍልዎ</h1></div>
         </div>
 
-        <LibrarySection
-          icon={<Folder size={16} />}
-          title="Projects"
-          items={projects}
-          activeId={activeProjectId}
-          onSelect={handleSelectProject}
-          onRename={handleRenameProject}
-          onDelete={handleDeleteProject}
-          getCount={(project) => project.chapters?.length ?? 0}
-          onAdd={handleNewProject}
-        />
-
-        <LibrarySection
-          icon={<BookOpen size={16} />}
-          title="Chapters"
-          items={activeProject?.chapters ?? []}
-          activeId={activeChapterId}
-          onSelect={handleSelectChapter}
-          onRename={handleRenameChapter}
-          onDelete={handleDeleteChapter}
-          getCount={(chapter) => chapter.body_length ?? 0}
-          onAdd={handleNewChapter}
-          onReorder={handleReorderChapters}
+        <ProjectExplorer
+          projects={projects}
+          expandedProjectIds={expandedProjectIds}
+          activeProjectId={activeProjectId}
+          activeChapterId={activeChapterId}
+          onToggleProject={toggleProjectExpanded}
+          onOpenProject={handleOpenProject}
+          onNewProject={handleNewProject}
+          onNewChapter={handleNewChapter}
+          onRenameProject={handleRenameProject}
+          onDeleteProject={handleDeleteProject}
+          onSelectChapter={handleSelectChapter}
+          onRenameChapter={handleRenameChapter}
+          onDeleteChapter={handleDeleteChapter}
+          onReorderChapters={handleReorderChapters}
         />
       </aside>
 
@@ -746,7 +822,7 @@ function handleDeleteChapter(chapter) {
         </nav>
 
         <div className="workspace-body">
-          {activeTab === "write" && <TranscriptBox value={transcript} onChange={handleTranscriptChange} suggestions={pendingSuggestions} selectedSuggestionId={selectedSuggestionId} onSelectSuggestion={(id) => { setSelectedSuggestionId(id); setActiveTab("review"); }} />}
+          {activeTab === "write" && <TranscriptBox value={transcript} htmlValue={bodyHtml} onChange={handleTranscriptChange} suggestions={pendingSuggestions} selectedSuggestionId={selectedSuggestionId} onSelectSuggestion={(id) => { setSelectedSuggestionId(id); setActiveTab("review"); }} />}
           {activeTab === "review" && <ReviewPanel sourceText={transcript} suggestions={pendingSuggestions} selectedSuggestion={selectedSuggestion} selectedSuggestionId={selectedSuggestionId} onSelectSuggestion={setSelectedSuggestionId} onAccept={applySuggestion} onReject={rejectSuggestion} onAcceptAll={approveAll} onRejectAll={rejectAll} onUndo={undo} undoDisabled={!undoStack.length} correctedText={review.correctedText} />}
           {activeTab === "versions" && <VersionsPanel versions={versions} onRestore={restoreVersion} />}
           {activeTab === "export" && <ExportPanel activeChapterId={activeChapterId} activeProjectId={activeProjectId} recordingBlob={recordingBlob} audioUploaded={audioUploaded} onExportText={(format) => downloadChapter(activeChapterId, format)} onExportProject={(format) => downloadProject(activeProjectId, format)} onDownloadAudio={handleDownloadAudio} onDownloadLocalAudio={downloadLocalRecording} onDownloadBundle={() => downloadChapterBundle(activeChapterId)} onDownloadProjectBundle={() => downloadProjectBundle(activeProjectId)} />}
@@ -788,6 +864,200 @@ function handleDeleteChapter(chapter) {
         />
       )}
     </div>
+  );
+}
+
+function ProjectExplorer({
+  projects,
+  expandedProjectIds,
+  activeProjectId,
+  activeChapterId,
+  onToggleProject,
+  onOpenProject,
+  onNewProject,
+  onNewChapter,
+  onRenameProject,
+  onDeleteProject,
+  onSelectChapter,
+  onRenameChapter,
+  onDeleteChapter,
+  onReorderChapters,
+}) {
+  const [draggedChapterId, setDraggedChapterId] = useState(null);
+  const [dropTargetChapterId, setDropTargetChapterId] = useState(null);
+  const [dragItems, setDragItems] = useState(null);
+  const dragCommittedRef = useRef(false);
+
+  function chaptersForProject(project) {
+    return dragItems?.projectId === project.id ? dragItems.items : project.chapters ?? [];
+  }
+
+  function movedChapters(sourceId, targetId, sourceItems) {
+    if (sourceId === targetId) return sourceItems;
+
+    const sourceIndex = sourceItems.findIndex((item) => item.id === sourceId);
+    const targetIndex = sourceItems.findIndex((item) => item.id === targetId);
+    if (sourceIndex < 0 || targetIndex < 0) return null;
+
+    const nextItems = [...sourceItems];
+    const [movedItem] = nextItems.splice(sourceIndex, 1);
+    nextItems.splice(targetIndex, 0, movedItem);
+    return nextItems;
+  }
+
+  function commitDragOrder() {
+    if (!dragItems) return;
+    const project = projects.find((item) => item.id === dragItems.projectId);
+    const originalItems = project?.chapters ?? [];
+    if (!sameOrder(dragItems.items, originalItems)) {
+      dragCommittedRef.current = true;
+      onReorderChapters(dragItems.projectId, dragItems.items);
+    }
+  }
+
+  function clearDragState() {
+    setDraggedChapterId(null);
+    setDropTargetChapterId(null);
+    setDragItems(null);
+  }
+
+  function handleDragStart(event, project, chapter) {
+    setDraggedChapterId(chapter.id);
+    setDragItems({ projectId: project.id, items: project.chapters ?? [] });
+    dragCommittedRef.current = false;
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", String(chapter.id));
+  }
+
+  function handleDragOver(event, project, chapter) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+
+    const sourceId = draggedChapterId ?? Number(event.dataTransfer.getData("text/plain"));
+    const sourceItems = dragItems?.projectId === project.id ? dragItems.items : project.chapters ?? [];
+    const nextItems = movedChapters(sourceId, chapter.id, sourceItems);
+
+    if (nextItems && !sameOrder(nextItems, sourceItems)) {
+      setDragItems({ projectId: project.id, items: nextItems });
+    }
+
+    setDropTargetChapterId(chapter.id);
+  }
+
+  function handleDrop(event) {
+    event.preventDefault();
+    commitDragOrder();
+    clearDragState();
+  }
+
+  function handleDragEnd() {
+    if (!dragCommittedRef.current) commitDragOrder();
+    clearDragState();
+  }
+
+  function handleChapterKeyDown(event, project, chapter) {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+
+    event.preventDefault();
+    const chapters = project.chapters ?? [];
+    const currentIndex = chapters.findIndex((item) => item.id === chapter.id);
+    const targetIndex = event.key === "ArrowUp" ? currentIndex - 1 : currentIndex + 1;
+
+    if (targetIndex < 0 || targetIndex >= chapters.length) return;
+    const nextItems = movedChapters(chapter.id, chapters[targetIndex].id, chapters);
+    if (nextItems && !sameOrder(nextItems, chapters)) {
+      onReorderChapters(project.id, nextItems);
+    }
+  }
+
+  return (
+    <section className="library-section project-tree-section">
+      <div className="library-heading">
+        <Folder size={16} />
+        <span>Projects</span>
+        <button className="section-add-button" type="button" onClick={onNewProject} title="New project" aria-label="New project"><Plus size={15} /></button>
+      </div>
+
+      <div className="project-tree" role="tree" aria-label="Projects and chapters">
+        {projects.map((project) => {
+          const expanded = expandedProjectIds.has(project.id);
+          const chapters = chaptersForProject(project);
+          const projectActive = project.id === activeProjectId;
+
+          return (
+            <div className="tree-project" key={project.id}>
+              <div className={projectActive ? "tree-row project-row active" : "tree-row project-row"}>
+                <button
+                  className="tree-disclosure"
+                  type="button"
+                  aria-label={expanded ? `Collapse ${project.name}` : `Expand ${project.name}`}
+                  aria-expanded={expanded}
+                  onClick={() => onToggleProject(project.id)}
+                >
+                  {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                </button>
+                <button className="tree-main project-main" type="button" onClick={() => onOpenProject(project)}>
+                  <Folder size={16} />
+                  <span className="tree-title">{project.name}</span>
+                  <small className="tree-meta">{project.chapters?.length ?? 0}</small>
+                </button>
+                <div className="tree-actions">
+                  <button className="row-mini-button" type="button" title="New chapter" aria-label={`New chapter in ${project.name}`} onClick={() => onNewChapter(project.id)}><Plus size={14} /></button>
+                  <button className="row-mini-button" type="button" title="Rename project" aria-label={`Rename ${project.name}`} onClick={() => onRenameProject(project)}><Edit3 size={14} /></button>
+                  <button className="row-mini-button danger" type="button" title="Delete project" aria-label={`Delete ${project.name}`} onClick={() => onDeleteProject(project)}><Trash2 size={14} /></button>
+                </div>
+              </div>
+
+              {expanded && (
+                <div className="tree-children" role="group">
+                  {chapters.length ? chapters.map((chapter) => (
+                    <div
+                      key={chapter.id}
+                      className={[
+                        "tree-row",
+                        "chapter-row",
+                        chapter.id === activeChapterId ? "active" : "",
+                        draggedChapterId === chapter.id ? "dragging" : "",
+                        dropTargetChapterId === chapter.id && draggedChapterId !== chapter.id ? "drop-target" : "",
+                      ].filter(Boolean).join(" ")}
+                      onDragOver={(event) => handleDragOver(event, project, chapter)}
+                      onDrop={handleDrop}
+                      onDragLeave={() => {
+                        if (dropTargetChapterId === chapter.id) setDropTargetChapterId(null);
+                      }}
+                    >
+                      <button
+                        className="drag-handle"
+                        type="button"
+                        draggable
+                        title="Drag to reorder"
+                        aria-label={`Reorder ${chapter.title}`}
+                        onDragStart={(event) => handleDragStart(event, project, chapter)}
+                        onDragEnd={handleDragEnd}
+                        onKeyDown={(event) => handleChapterKeyDown(event, project, chapter)}
+                      >
+                        <GripVertical size={14} />
+                      </button>
+                      <button className="tree-main chapter-main" type="button" onClick={() => onSelectChapter(chapter)}>
+                        <BookOpen size={15} />
+                        <span className="tree-title">{chapter.title}</span>
+                        <small className="tree-meta">{chapter.body_length ?? 0}</small>
+                      </button>
+                      <div className="tree-actions">
+                        <button className="row-mini-button" type="button" title="Rename chapter" aria-label={`Rename ${chapter.title}`} onClick={() => onRenameChapter(chapter)}><Edit3 size={14} /></button>
+                        <button className="row-mini-button danger" type="button" title="Delete chapter" aria-label={`Delete ${chapter.title}`} onClick={() => onDeleteChapter(chapter)}><Trash2 size={14} /></button>
+                      </div>
+                    </div>
+                  )) : (
+                    <div className="tree-empty">No chapters</div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 
@@ -1211,6 +1481,11 @@ function rangesOverlap(startA, endA, startB, endB) {
 function sameOrder(left, right) {
   if (left.length !== right.length) return false;
   return left.every((item, index) => item.id === right[index]?.id);
+}
+
+function sameIdSet(left, right) {
+  if (left.size !== right.size) return false;
+  return [...left].every((id) => right.has(id));
 }
 
 function VersionsPanel({ versions, onRestore }) {

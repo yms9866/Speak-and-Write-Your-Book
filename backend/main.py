@@ -49,6 +49,7 @@ from storage import (
 )
 from transcriber import (
     apply_suggestions,
+    generate_image_with_gemini,
     get_transcriber,
     suggest_corrections,
     transcribe_audio_with_gemini,
@@ -113,6 +114,10 @@ class ApplyCorrectionsRequest(BaseModel):
     text: str = ""
     suggestions: list[dict[str, Any]] = Field(default_factory=list)
     approved_ids: list[str] = Field(default_factory=list)
+
+
+class ImageGenerateRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=4000)
 
 
 @app.on_event("startup")
@@ -338,6 +343,14 @@ async def api_process_chapter_text(
         "originalText": text,
         **result,
     }
+
+
+@app.post("/api/generate-image")
+async def api_generate_image(payload: ImageGenerateRequest) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(generate_image_with_gemini, payload.prompt)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/chapters/{chapter_id}/apply-corrections")

@@ -75,6 +75,7 @@ def init_db() -> None:
         _ensure_column(db, "chapters", "body_html", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(db, "chapter_versions", "body_html", "TEXT NOT NULL DEFAULT ''")
         _backfill_chapter_sort_order(db)
+        _backfill_chapter_body_html(db)
         db.commit()
 
 
@@ -117,6 +118,23 @@ def _backfill_chapter_sort_order(db: sqlite3.Connection) -> None:
                 "UPDATE chapters SET sort_order = ? WHERE id = ?",
                 (index, row["id"]),
             )
+
+
+def _backfill_chapter_body_html(db: sqlite3.Connection) -> None:
+    rows = db.execute(
+        """
+        SELECT id, body
+        FROM chapters
+        WHERE COALESCE(body_html, '') = ''
+          AND COALESCE(body, '') != ''
+        """
+    ).fetchall()
+
+    for row in rows:
+        db.execute(
+            "UPDATE chapters SET body_html = ? WHERE id = ?",
+            (plain_text_to_html(row["body"]), row["id"]),
+        )
 
 
 def ensure_seed_data() -> None:
@@ -392,7 +410,13 @@ def append_chapter_text(chapter_id: int, text: str) -> dict[str, Any] | None:
         return current
 
     body = f"{existing}\n{addition}" if existing else addition
-    return update_chapter(chapter_id, current["title"], body)
+    existing_html = (current.get("body_html") or "").strip()
+    addition_html = "".join(
+        f"<p>{escape(line) or '<br>'}</p>"
+        for line in addition.splitlines()
+    )
+    body_html = f"{existing_html}{addition_html}" if existing_html else plain_text_to_html(body)
+    return update_chapter(chapter_id, current["title"], body, body_html)
 
 
 def delete_chapter(chapter_id: int) -> bool:

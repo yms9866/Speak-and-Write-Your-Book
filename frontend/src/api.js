@@ -73,6 +73,13 @@ export function applyCorrections(chapterId, text, suggestions, approvedIds) {
   });
 }
 
+export function generateImage(prompt) {
+  return request("/api/generate-image", {
+    method: "POST",
+    body: JSON.stringify({ prompt }),
+  });
+}
+
 export function warmTranscriber() { return request("/api/transcriber/warmup", { method: "POST", body: JSON.stringify({}) }); }
 
 export function transcribeChapterAudio(chapterId, blob, { append = false, saveRecording = true, mode = "batch", engine = "gemini", filename = "recording.webm" } = {}) {

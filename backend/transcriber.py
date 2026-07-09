@@ -534,6 +534,118 @@ def suggest_corrections(
     return result
 
 
+def generate_image_with_gemini(prompt: str) -> dict[str, Any]:
+    prompt = (prompt or "").strip()
+    if not prompt:
+        raise RuntimeError("Select text in the editor before generating an image.")
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set.")
+
+    model = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").strip()
+    image_prompt = f"""
+Create a polished, useful image for this selected passage from an Amharic writing project.
+Keep the composition clear and editorial. Do not add large readable text unless the passage explicitly asks for text in the image.
+
+Selected passage:
+{prompt}
+""".strip()
+
+    payload = {
+        "model": model,
+        "input": [{"type": "text", "text": image_prompt}],
+        "response_format": {
+            "type": "image",
+            "mime_type": "image/jpeg",
+            "aspect_ratio": "16:9",
+        },
+    }
+
+    configured_timeout = os.getenv("GEMINI_IMAGE_TIMEOUT_SECONDS", "").strip()
+    try:
+        read_timeout = max(60.0, float(configured_timeout)) if configured_timeout else 180.0
+    except ValueError:
+        read_timeout = 180.0
+
+    print(
+        f"[GEMINI-IMAGE] request chars={len(prompt)} model={model} timeout={read_timeout:.0f}s",
+        flush=True,
+    )
+
+    response = requests.post(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        json=payload,
+        timeout=(15, read_timeout),
+    )
+
+    if not response.ok:
+        safe_error = response.text[:700]
+        raise RuntimeError(
+            f"Gemini image generation failed: HTTP {response.status_code}: {safe_error}"
+        )
+
+    image = extract_generated_image(response.json())
+    if not image:
+        raise RuntimeError("Gemini did not return an image.")
+
+    image_data, mime_type = image
+    return {
+        "provider": "gemini",
+        "model": model,
+        "mimeType": mime_type,
+        "data": image_data,
+        "prompt": prompt,
+    }
+
+
+def extract_generated_image(value: Any) -> tuple[str, str] | None:
+    if isinstance(value, dict):
+        preferred = value.get("output_image") or value.get("outputImage")
+        image = read_generated_image_block(preferred)
+        if image:
+            return image
+
+        image = read_generated_image_block(value)
+        if image:
+            return image
+
+        for child in value.values():
+            image = extract_generated_image(child)
+            if image:
+                return image
+
+    if isinstance(value, list):
+        for item in value:
+            image = extract_generated_image(item)
+            if image:
+                return image
+
+    return None
+
+
+def read_generated_image_block(value: Any) -> tuple[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+
+    inline_data = value.get("inlineData") or value.get("inline_data")
+    if isinstance(inline_data, dict) and inline_data.get("data"):
+        return (
+            str(inline_data["data"]),
+            str(inline_data.get("mimeType") or inline_data.get("mime_type") or "image/jpeg"),
+        )
+
+    data = value.get("data") or value.get("base64") or value.get("bytesBase64Encoded")
+    mime_type = value.get("mime_type") or value.get("mimeType") or "image/jpeg"
+    block_type = str(value.get("type") or "").lower()
+
+    if data and (block_type == "image" or str(mime_type).startswith("image/")):
+        return (str(data), str(mime_type))
+
+    return None
+
+
 def suggest_corrections_with_gemini(
     text: str,
     api_key: str,
